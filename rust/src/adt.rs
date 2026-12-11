@@ -284,7 +284,7 @@ fn mmu_enabled() -> bool {
     }
 }
 
-/// `fetch_update` that also works with the MMU off (see mmu_enabled()): then the boot CPU
+/// `try_update` that also works with the MMU off (see mmu_enabled()): then the boot CPU
 /// runs alone, with no SMP peer, proxy peer or guest, so a plain read-modify-write is exclusive.
 /// At runtime P_MMU_DISABLE/P_MMU_SHUTDOWN refuse while a secondary runs a call, and
 /// P_MMU_RESTORE to a state without M and C refuses while a secondary runs a call or
@@ -298,7 +298,7 @@ fn update(
     mut f: impl FnMut(usize) -> Option<usize>,
 ) -> Result<usize, usize> {
     if mmu_enabled() {
-        return cell.fetch_update(set, fetch, f);
+        return cell.try_update(set, fetch, f);
     }
     let old = cell.load(Ordering::Relaxed);
     let new = f(old).ok_or(old)?;
@@ -313,7 +313,7 @@ impl AdtRead {
             return Some(Self(false));
         }
         ADT_ACCESS
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
                 if n & (WRITING | SUBMITTERS) != 0
                     || n & READERS == READERS
                     || (n & RESERVATION != 0 && !dispatch_owner())
@@ -343,7 +343,7 @@ impl AdtWrite {
             return Some(Self(false));
         }
         ADT_ACCESS
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
                 (n == 0 || (n & !RESERVATION == 0 && dispatch_owner())).then_some(n | WRITING)
             })
             .ok()
