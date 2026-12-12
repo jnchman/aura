@@ -82,7 +82,7 @@ int main(int argc, char **argv)
     def run(chip, cpus, clusters=u32(4, 0x40006, 0xa0006), compat=None, live=None):
         tree = tmp / "synthetic.adt"
         if not live:
-            props = {"compatible": strs(compat or f"pmgr1,t{chip:x}")}
+            props = {"compatible": strs(*(compat or [f"pmgr1,t{chip:x}"]))}
             if clusters is not None:
                 props["clusters"] = clusters
             nodes = [{"name": f"cpu{i}", "props": {"reg": u32(cl << 8 | core),
@@ -112,7 +112,7 @@ def test_invalid_banks_refuse_all(start_bit, clusters):
 
 
 def test_t6031_wrong_pmgr_or_duplicate_cpu(start_bit):
-    assert start_bit(0x6031, T6031_CPUS, compat="pmgr1,t6030") == []
+    assert start_bit(0x6031, T6031_CPUS, compat=["pmgr1,t6030"]) == []
     assert start_bit(0x6031, T6031_CPUS + [(0, 1, 5)]) == []
     assert start_bit(0x6031, [(1, 1, 5)]) == []
 
@@ -163,6 +163,16 @@ def test_t6031_binned_sku(start_bit):
 def test_four_core_banks_unchanged(start_bit, chip):
     cpus = [(0, cl, c) for cl in range(3) for c in range(6)]
     assert start_bit(chip, cpus) == [1 << (4 * cl + c) for _d, cl, c in cpus]
+
+
+@pytest.mark.parametrize("chip", [0x6032, 0x6034])
+def test_t6031_fallback_preserves_sibling_banks(start_bit, chip):
+    cpus = [(0, 0, 0), (0, 1, 4), (0, 2, 0)]
+    if chip == 0x6032:
+        cpus.append((1, 0, 0))
+    compat = [f"pmgr1,t{chip:x}", "pmgr1,t6031"]
+    expected = [1 << (4 * cl + core) for _, cl, core in cpus]
+    assert start_bit(chip, cpus, compat=compat) == expected
 
 
 def test_t6050_six_core_banks_unchanged(start_bit):

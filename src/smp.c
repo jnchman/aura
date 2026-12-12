@@ -846,8 +846,11 @@ void smp_secondary_prep_el3(void)
  */
 static bool smp_init_cpu_start_bits(int pmgr)
 {
+    /* A fallback PMGR compatible does not describe the die topology. */
+    if (chip_id != T6031)
+        return true;
     if (!adt_is_compatible(adt, pmgr, "pmgr1,t6031"))
-        return chip_id != T6031; /* The four-core fallback aliases two P clusters here. */
+        return false; /* The four-core fallback aliases two P clusters here. */
 
     u32 clusters[3];
     if (ADT_GETPROP_ARRAY(adt, pmgr, "clusters", clusters) != sizeof(clusters))
