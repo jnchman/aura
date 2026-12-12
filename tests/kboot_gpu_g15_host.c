@@ -1911,12 +1911,23 @@ static void t8122_j613_standin_fuse_on_fault(void)
 
 static void t8122_standin_fuse_not_air(void)
 {
-    /* A non-Air T8122 root: the fuse is still read (it is the die's), but the full start
-     * cannot publish the identity witness, so the switch is refused */
-    prepare_j613_setup(0x3ff, 1);
+    /* A die compatible and a measured identity suffice without a board name. */
+    prepare_j613_standin_fuse(1, 0);
     CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,t8122"));
-    CHK(fdt_setprop_string(dtbuf, fdt_path_offset(dtbuf, "/chosen"), "aurora,t8122-gpu-fuse-leakage",
-                           "1"));
+    run();
+    assert(!strcmp(status_of(dtbuf, "/soc/gpu@292400000"), "okay"));
+    assert(identity_u32("probe-result") == T8122_ID_PASS);
+    assert(identity_u32("core-mask-0") == 0x3ff);
+    assert(gpu_u32("apple,core-leak-coef") == float_bits(10924.0f));
+    expect_fuse_prop(10924, 342);
+    assert(pmgr_enables == 1 && !pmgr_disables && !unguarded_faults);
+}
+
+static void t8122_standin_fuse_missing_soc(void)
+{
+    /* A board name alone must still fail before powering the GPU. */
+    prepare_j613_standin_fuse(1, 0);
+    CHK(fdt_setprop_string(dtbuf, 0, "compatible", "apple,j613"));
     run();
     expect_gpu_off(dtbuf);
     assert(!pmgr_enables && mmio_reads == 2 && !unguarded_faults);
@@ -4239,6 +4250,7 @@ static const struct {
     {"t8122-j613-standin-fuse-on", t8122_j613_standin_fuse_on},
     {"t8122-j613-standin-fuse-on-fault", t8122_j613_standin_fuse_on_fault},
     {"t8122-standin-fuse-not-air", t8122_standin_fuse_not_air},
+    {"t8122-standin-fuse-missing-soc", t8122_standin_fuse_missing_soc},
     {"t8122-j615-full14", t8122_j615_full14},
     {"t8122-air-per-mac-power", t8122_air_per_mac_power},
     {"t8122-j615-full14-unknown-image", t8122_j615_full14_unknown_image},
