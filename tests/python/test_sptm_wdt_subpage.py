@@ -1,0 +1,220 @@
+# SPDX-License-Identifier: MIT
+"""Exercise the standalone J516C router with a byte oracle and no hardware."""
+
+from pathlib import Path
+import subprocess
+
+import pytest
+
+
+SRC = Path(__file__).resolve().parents[2] / "src"
+
+HARNESS = r"""
+#include <assert.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "sptm_virt_s2r_subpage.h"
+
+#define BANK 0x2a0280000ULL
+#define SIZE 0x68000
+#define PAGE 4096
+
+static struct s2r_subpage_range guards[] = {
+    {BANK + 0x54000, 16384},
+    {BANK + 0x48258, 4},
+    {BANK + 0x40008, 4},
+    {BANK + 0x4000c, 4},
+    {BANK + 0x40020, 4},
+    {BANK + 0x10000, 16384}, /* synthetic extra owner */
+};
+static const struct s2r_subpage_map map = {{BANK, SIZE}, guards, 5};
+
+struct probe {
+    struct s2r_subpage_access expected;
+    unsigned guarded, observed;
+    bool succeed;
+};
+
+static bool record(struct probe *p, const struct s2r_subpage_access *a)
+{
+    assert(a->ipa == p->expected.ipa && a->next_page == p->expected.next_page);
+    assert(a->bytes == p->expected.bytes && a->write == p->expected.write);
+    return p->succeed;
+}
+
+static bool guard(void *ctx, const struct s2r_subpage_access *a)
+{
+    struct probe *p = ctx;
+    p->guarded++;
+    return record(p, a);
+}
+
+static bool observe(void *ctx, const struct s2r_subpage_access *a)
+{
+    struct probe *p = ctx;
+    p->observed++;
+    return record(p, a);
+}
+
+static void check(const struct s2r_subpage_map *m, struct s2r_subpage_access a,
+                  enum s2r_subpage_owner want)
+{
+    struct probe p = {.expected = a, .succeed = true};
+    assert(s2r_subpage_classify(m, a) == want);
+    bool ok = s2r_subpage_dispatch(m, a, guard, observe, &p);
+    assert(ok == (want != S2R_SUBPAGE_REFUSE));
+    assert(p.guarded == (want == S2R_SUBPAGE_WDT));
+    assert(p.observed == (want == S2R_SUBPAGE_PMGR));
+}
+
+/* Independent byte oracle for well-formed operations, including noncontiguous
+ * translations. Merge adjacent words, and use offsets within the 4K pages. */
+static enum s2r_subpage_owner oracle(struct s2r_subpage_access a)
+{
+    bool wdt = false, pmgr = false;
+    for (unsigned i = 0; i < a.bytes; i++) {
+        unsigned offset = a.ipa % PAGE + i;
+        u64 addr = offset < PAGE ? a.ipa + i : a.next_page + offset - PAGE;
+        if (addr < BANK || addr >= BANK + SIZE)
+            return S2R_SUBPAGE_REFUSE;
+        unsigned page = (addr - BANK) / PAGE, pos = addr % PAGE;
+        if ((page >= 84 && page <= 87) ||
+            (page == 72 && pos >= 0x258 && pos <= 0x25b) ||
+            (page == 64 && ((pos >= 8 && pos <= 15) || (pos >= 32 && pos <= 35))))
+            wdt = true;
+        else
+            pmgr = true;
+    }
+    if (wdt && pmgr)
+        return S2R_SUBPAGE_REFUSE;
+    return wdt ? S2R_SUBPAGE_WDT : S2R_SUBPAGE_PMGR;
+}
+
+static void sweep(unsigned bytes, bool write)
+{
+    for (u64 ipa = BANK; ipa < BANK + SIZE; ipa++) {
+        struct s2r_subpage_access a = {.ipa = ipa, .bytes = bytes, .write = write};
+        if (ipa % PAGE + bytes > PAGE)
+            a.next_page = ipa - ipa % PAGE + PAGE;
+        check(&map, a, oracle(a));
+    }
+}
+
+static void split(bool write)
+{
+    /* Every possible split point, both first-page owners and every possible
+     * target page (including aliases and the first outside page). */
+    for (unsigned bytes = 2; bytes <= 64; bytes *= 2)
+        for (unsigned tail = 1; tail < bytes; tail++)
+            for (unsigned page = 0; page <= SIZE / PAGE; page++)
+                for (unsigned first = 83; first <= 84; first++) {
+                    struct s2r_subpage_access a = {
+                        BANK + (first + 1) * PAGE - tail, BANK + page * PAGE, bytes, write
+                    };
+                    check(&map, a, oracle(a));
+                }
+}
+
+static void inventory(void)
+{
+    struct s2r_subpage_access a = {BANK + 0x40008, 0, 4, true};
+    check(NULL, a, S2R_SUBPAGE_REFUSE);
+    struct s2r_subpage_map m = map;
+    m.guards = NULL;
+    check(&m, a, S2R_SUBPAGE_REFUSE);
+    m = map;
+    m.pmgr.base++;
+    check(&m, a, S2R_SUBPAGE_REFUSE);
+    m = map;
+    m.pmgr.size--;
+    check(&m, a, S2R_SUBPAGE_REFUSE);
+    m = map;
+    for (m.count = 0; m.count <= 6; m.count++)
+        if (m.count != 5)
+            check(&m, a, S2R_SUBPAGE_REFUSE);
+    m.count = SIZE_MAX;
+    check(&m, a, S2R_SUBPAGE_REFUSE);
+    for (unsigned i = 0; i < map.count; i++) {
+        struct s2r_subpage_range saved = guards[i];
+        guards[i].base++;
+        check(&map, a, S2R_SUBPAGE_REFUSE);
+        guards[i] = saved;
+        guards[i].size--;
+        check(&map, a, S2R_SUBPAGE_REFUSE);
+        guards[i] = guards[(i + 1) % map.count];
+        check(&map, a, S2R_SUBPAGE_REFUSE);
+        guards[i] = saved;
+    }
+}
+
+static void invalid(bool write)
+{
+    const struct s2r_subpage_access cases[] = {
+        {0, 0, 4, write}, {BANK - 1, BANK, 2, write}, {BANK + SIZE, 0, 1, write},
+        {0x2a05c4000ULL, 0, 4, write}, /* timer */
+        {UINT64_MAX - 1, BANK, 4, write}, {BANK, 0, 0, write},
+        {BANK, 0, 3, write}, {BANK, 0, 128, write}, {BANK, 0, UINT_MAX, write},
+        {BANK, BANK, 1, write}, {BANK + 4095, 0, 2, write},
+        {BANK + 4095, BANK + 1, 2, write}, {BANK + 4095, BANK - PAGE, 2, write},
+        {BANK + 4095, UINT64_MAX - 4095, 64, write},
+    };
+    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+        check(&map, cases[i], S2R_SUBPAGE_REFUSE);
+}
+
+static void failure(bool write)
+{
+    struct s2r_subpage_access w = {BANK + 0x4000b, 0, 4, write};
+    struct s2r_subpage_access p = {BANK + 0x40010, 0, 4, write};
+    struct probe probe = {.expected = w};
+    assert(!s2r_subpage_dispatch(&map, w, NULL, observe, &probe));
+    assert(!s2r_subpage_dispatch(&map, p, guard, NULL, &probe));
+    assert(!probe.guarded && !probe.observed);
+    assert(!s2r_subpage_dispatch(&map, w, guard, observe, &probe));
+    assert(probe.guarded == 1 && !probe.observed);
+    probe.expected = p;
+    assert(!s2r_subpage_dispatch(&map, p, guard, observe, &probe));
+    assert(probe.guarded == 1 && probe.observed == 1);
+}
+
+int main(int argc, char **argv)
+{
+    assert(argc == 3);
+    bool write = !strcmp(argv[2], "write");
+    if (!strcmp(argv[1], "inventory"))
+        inventory();
+    else if (!strcmp(argv[1], "split"))
+        split(write);
+    else if (!strcmp(argv[1], "invalid"))
+        invalid(write);
+    else if (!strcmp(argv[1], "failure"))
+        failure(write);
+    else
+        sweep(atoi(argv[1]), write);
+}
+"""
+
+
+@pytest.fixture(scope="module")
+def router(tmp_path_factory):
+    build = tmp_path_factory.mktemp("wdt-subpage")
+    source = build / "test.c"
+    source.write_text(HARNESS)
+    exe = build / "test"
+    subprocess.run([
+        "clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer",
+        "-iquote", str(SRC), str(source), str(SRC / "sptm_virt_s2r_subpage.c"), "-o", str(exe),
+    ], check=True)
+    return exe
+
+
+@pytest.mark.parametrize("direction", ["read", "write"])
+@pytest.mark.parametrize("case", [1, 2, 4, 8, 16, 32, 64, "split", "invalid", "failure"])
+def test_routing(router, direction, case):
+    subprocess.run([router, str(case), direction], check=True, timeout=30)
+
+
+def test_guard_inventory(router):
+    subprocess.run([router, "inventory", "write"], check=True, timeout=30)
