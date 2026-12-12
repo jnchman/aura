@@ -803,6 +803,28 @@ def test_stage_1_loss_survives_a_stage_2_owner_marker_line(tools):
     graphics_off(boot(tools, "stage2", GPU_ON + b"m1n1.config-lost=0\n", trailer=forwarded))
 
 
+@pytest.mark.parametrize("line", [
+    b"chainload=OTHER-ESP;aurora/stage2.bin\n",
+    b"chainload=ESP-UUID;other/stage2.bin\n",
+    b"boot=OTHER-ESP;Image;board.dtb;-\n",
+])
+def test_configured_stage_1_refuses_conflicting_targets(tools, line):
+    r = run(tools, "stage1", M1N1 + line, board="j516c", target="ESP-UUID;aurora/stage2.bin")
+    assert r.rc == -1 and not r.booted and not r.chainloaded and not r.forwarded, r.stdout
+
+
+def test_j516c_linux_stages_keep_configured_esp_and_ignore_guest_selector(tools):
+    # Only the separate SPTM_VIRT_ESP image implements macos=.
+    guest = b"macos=OTHER-ESP;guest\n"
+    stale = b"chosen.aurora,efi-system-partition=OTHER-ESP\n"
+    r = run(tools, "stage1", M1N1 + guest + stale, board="j516c",
+            target="ESP-UUID;aurora/stage2.bin")
+    assert r.rc == 0 and r.chainloaded and guest not in r.forwarded, r.stdout
+    b = boot(tools, "stage2", guest + stale, board="j516c", trailer=r.forwarded)
+    assert b.rc == 0 and b.booted and not b.chainloaded, b.stdout
+    assert b.chosen["aurora,efi-system-partition"] == "ESP-UUID"
+
+
 def test_a_clean_stage_1_hands_over_its_lines_only(tools):
     forwarded = stage1(tools, b"chosen.aurora,efi-system-partition=X\n")
     assert b"config-lost" not in forwarded
