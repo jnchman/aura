@@ -529,13 +529,22 @@ def iboot_copies(adt):
     mm = adt["/chosen/memory-map"]._properties
     copies = []
     for name in IBOOT_COPIES:
-        try:
-            pa, size = int(mm[name][0]), int(mm[name][1])
-        except (KeyError, IndexError, TypeError, ValueError):
+        if name not in mm:
             continue
-        if size and pa != 0xFFFFFFFFFFFFFFFF and not pa & 0x3fff:
-            copies.append((name, pa, size))
-            print(f"iBoot {name} 0x{pa:x}+0x{size:x} -> copied to the blob tail")
+        value = mm[name]
+        # The ADT decoder leaves the all-ones absent sentinel as raw bytes.
+        if value == b"\xff" * 16:
+            continue
+        if not isinstance(value, (tuple, list)) or len(value) != 2:
+            raise ValueError(f"iBoot {name}: expected an address and size")
+        pa, size = value
+        if (pa, size) == (0xffffffffffffffff, 0xffffffffffffffff):
+            continue
+        if (not isinstance(pa, int) or not isinstance(size, int) or pa <= 0 or pa & 0x3fff or
+                size <= 0 or pa + size >= 1 << 64):
+            raise ValueError(f"iBoot {name}: invalid source range")
+        copies.append((name, pa, size))
+        print(f"iBoot {name} 0x{pa:x}+0x{size:x} -> copied to the blob tail")
     return copies
 
 
@@ -618,7 +627,7 @@ def write_plan(p, u, iface, sym, plan, images):
     copies = [ld for ld in plan.loads if ld.image == "copy"]
     for ld in copies:
         for other in plan.loads:
-            if other is not ld and other.pa < ld.fileoff + ld.size and ld.fileoff < other.pa + other.total:
+            if other.pa < ld.fileoff + ld.size and ld.fileoff < other.pa + other.total:
                 raise SystemExit(f"{other.what} at 0x{other.pa:x} overwrites the source of {ld.what}")
     for ld in copies:
         print(f"copying {ld.what:22s} 0x{ld.fileoff:x} -> 0x{ld.pa:x} (0x{ld.size:x})")

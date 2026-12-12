@@ -683,6 +683,25 @@ AURA_XTEXT static u32 aw_chosen_kids(struct aw *w)
 
 static u8 aw_val[0x800]; /* one rewritten property value */
 
+/* The ESP reader selects only aligned, nonempty regions. Check the original property as
+ * well, so malformed inputs cannot disappear from the copy list as if they were absent. */
+AURA_XTEXT static bool aw_copy_matches(const struct esp_plan_in *in, const char *name,
+                                       const u8 *v, u32 len)
+{
+    static const char *const names[] = {"RTBuddySeg", "SEPFW", "SEPPatches", "uStuff", "preoslog"};
+    for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(name, names[i]))
+            continue;
+        if (len != 16)
+            return false;
+        for (u32 j = 0; j < in->ncopies; j++)
+            if (!strcmp(name, in->copies[j].name))
+                return rd64(v) == in->copies[j].pa && rd64(v + 8) == in->copies[j].size;
+        return rd64(v) == ABSENT && rd64(v + 8) == ABSENT;
+    }
+    return true;
+}
+
 /* Pass 2: copy the node at off with every edit applied. Returns the offset past it. */
 AURA_XTEXT static u32 aw_node(struct aw *w, u32 off, char *path, u32 plen, int depth)
 {
@@ -708,6 +727,10 @@ AURA_XTEXT static u32 aw_node(struct aw *w, u32 off, char *path, u32 plen, int d
         u32 lf = rd32(w->a + p + 32), len = lf & 0x7fffffff, fl = lf >> 31;
         const u8 *v = w->a + p + 36;
         p += 36 + ((len + 3) & ~3);
+        if (mm && !aw_copy_matches(in, name, v, len)) {
+            esp_fmt(w->err, sizeof(w->err), "invalid iBoot copy %s", name);
+            w->bad = true;
+        }
         if (aw_dropped(w, path, name))
             continue;
         onp++;
@@ -1010,7 +1033,17 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     c.tail = c.head;
     struct aw *w = NULL;
     u64 rtb_dst = 0, rtb_size = 0;
+    if (in->ncopies > sizeof(in->copies) / sizeof(in->copies[0]))
+        FAIL("plan: too many iBoot copies");
     for (u32 i = 0; i < in->ncopies; i++) {
+        u64 pa = in->copies[i].pa, size = in->copies[i].size;
+        if (!pa || (pa & (PAGE - 1)) || !size || size > ABSENT - pa || pa < in->dram_base ||
+            size > in->mem_size_actual || pa - in->dram_base > in->mem_size_actual - size ||
+            size > ABSENT - (PAGE - 1) || rp(size) > ABSENT - c.head)
+            FAIL("plan: invalid iBoot source %s", in->copies[i].name);
+        for (u32 j = 0; j < i; j++)
+            if (!strcmp(in->copies[i].name, in->copies[j].name))
+                FAIL("plan: duplicate iBoot copy %s", in->copies[i].name);
         bad |= esp_load(out, in->copies[i].name, c.head, ESP_NIMG, in->copies[i].pa,
                         in->copies[i].size, rp(in->copies[i].size));
         bad |= esp_reg(out, in->copies[i].name, c.head, in->copies[i].size);
@@ -1022,6 +1055,9 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     }
     c.tail = c.head;
     out->blob_end = c.head;
+    for (u32 i = 0; i < in->ncopies; i++)
+        if (in->copies[i].pa < out->blob_end && out->txm_pa < in->copies[i].pa + in->copies[i].size)
+            FAIL("plan: iBoot source %s overlaps the guest blob", in->copies[i].name);
 
     bad |= esp_reg(out, "DeviceTree", out->adt_pa, adt_space + PAGE);
     bad |= esp_reg(out, "RAMDisk", rd_pa, 0);

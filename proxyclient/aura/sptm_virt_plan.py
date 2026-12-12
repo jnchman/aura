@@ -413,7 +413,7 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
               cmdline="serial=3 -v", trustcache=b"", boot_flags=0, ramdisk_size=0,
               placement_shift=None, blob_base=None, hide_nodes=(), xnu_serial=None,
               drop_props=(), cl4_regions=None, cl4_entry=0, cl4_virt=0,
-              exclave_integrity=b"", exclave_trustcache=b"", iboot_copies=(),
+              exclave_integrity=b"", exclave_trustcache=b"", iboot_copies=None,
               diag_record=False, os_long_version=None, video=None, chosen_props=None):
     """Compute the whole iBoot->SPTM handoff.
 
@@ -687,7 +687,11 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
 
     # iBoot's data regions, copied to the tail in iBoot's native order (see iboot_copies).
     iboot_moved = {}
-    for rn, src, size in iboot_copies:
+    for rn, src, size in iboot_copies or ():
+        if (rn in iboot_moved or not isinstance(src, int) or not isinstance(size, int) or
+                src <= 0 or src % PAGE or size <= 0 or src + size >= 1 << 64 or
+                src < dram_base or src + size > dram_base + mem_size_actual):
+            raise ValueError(f"iBoot {rn}: duplicate or invalid source range")
         total = round_page(size)
         loads.append(Load(rn, head[0], "copy", fileoff=src, size=size, total=total))
         iboot_moved[rn] = (src, head[0], size)
@@ -696,6 +700,22 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     tail[0] = head[0]
 
     blob_end = head[0]
+    for rn, (src, _dst, size) in iboot_moved.items():
+        # Include the copy itself, padding, device tree and boot_args in the exclusion.
+        if src < blob_end and txm_pa < src + size:
+            raise ValueError(f"iBoot {rn}: source overlaps the guest blob")
+
+    if iboot_copies is not None:
+        # A parsed property may have been omitted or truncated before the caller got here.
+        for rn, value, _ in mm.props:
+            if rn not in ("RTBuddySeg", "SEPFW", "SEPPatches", "uStuff", "preoslog"):
+                continue
+            if rn in iboot_moved:
+                src, _dst, size = iboot_moved[rn]
+            else:
+                src = size = ABSENT
+            if value != struct.pack("<QQ", src, size):
+                raise ValueError(f"iBoot {rn}: memory-map does not match the copy plan")
 
     # The ADT memory-map entry for DeviceTree covers the tree and the spare page after it.
     regions["DeviceTree"] = (adt_pa, adt_size_rounded + PAGE)

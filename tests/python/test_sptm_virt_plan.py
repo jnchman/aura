@@ -316,3 +316,27 @@ def test_duplicate_catalog_property():
     mm.props.extend([[CATALOGS[0], bytes(16), 0]] * 2)
     with pytest.raises(ValueError, match="duplicate"):
         synthetic_plan(plan_mod.adt_build(root), **cl4_inputs())
+
+
+@pytest.mark.parametrize("src,size", [(0, 1), (DRAM + 1, 1), (DRAM, 0), (DRAM - PAGE, 1),
+                                      (DRAM + 0x200000000 - PAGE, PAGE + 1), (DRAM, 1 << 64)])
+def test_iboot_copy_bounds(src, size):
+    with pytest.raises(ValueError, match="SEPFW"):
+        synthetic_plan(adt_blob(), iboot_copies=[("SEPFW", src, size)])
+
+
+def test_iboot_copy_overlaps_own_destination():
+    dst = synthetic_plan(adt_blob(), iboot_copies=[("SEPFW", DRAM, 64)]).regions["SEPFW"][0]
+    with pytest.raises(ValueError, match="SEPFW"):
+        synthetic_plan(adt_blob(), iboot_copies=[("SEPFW", dst, 64)])
+
+
+def test_iboot_copy_raw_property_matches_plan():
+    root, _ = plan_mod.adt_parse(adt_blob())
+    mm = plan_mod.adt_find(root, "chosen/memory-map")
+    mm.props.append(["SEPFW", struct.pack("<QQ", DRAM, 64), 0])
+    adt = plan_mod.adt_build(root)
+    for copies in ([], [("SEPFW", DRAM, 63)], [("SEPFW", DRAM, 64)] * 2):
+        with pytest.raises(ValueError, match="SEPFW"):
+            synthetic_plan(adt, iboot_copies=copies)
+    synthetic_plan(adt, iboot_copies=[("SEPFW", DRAM, 64)])

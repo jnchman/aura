@@ -519,6 +519,32 @@ def test_esp_empty_catalogs():
         c_plan(bundle, adt, dict(lens, **{key: 0}), files[3], [], VIDEO, error="cl4")
 
 
+@patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))
+@patch.object(esp_macos, "hide_nodes", lambda *_: ([], [1]))
+def test_esp_iboot_copies():
+    from test_sptm_virt_plan import adt_blob
+
+    files, exclave, lens = synthetic_esp()
+    bundle = esp_macos.build(*files, adt_blob(), exclave=exclave)
+    root, _ = plan_mod.adt_parse(adt_blob())
+    mm = plan_mod.adt_find(root, "chosen/memory-map")
+    prop = ["SEPFW", b"", 0]
+    mm.props.append(prop)
+    for value in (b"bad", *(struct.pack("<QQ", pa, size) for pa, size in (
+            (0, 1), (DRAM + 1, 1), (DRAM, 0), (DRAM - 0x4000, 1),
+            (DRAM + ACTUAL - 0x4000, 0x4001), (DRAM, 2**64 - 1)))):
+        prop[1] = value
+        adt = plan_mod.adt_build(root)
+        c_plan(bundle, adt, lens, files[3], copies_from(adt), VIDEO, error="SEPFW")
+    prop[1] = struct.pack("<QQ", DRAM, 64)
+    plan = compare(*files, plan_mod.adt_build(root), exclave, None)
+    prop[1] = struct.pack("<QQ", plan.regions["SEPFW"][0], 64)
+    adt = plan_mod.adt_build(root)
+    c_plan(bundle, adt, lens, files[3], copies_from(adt), VIDEO, error="SEPFW")
+    prop[1] = bytes([255]) * 16
+    compare(*files, plan_mod.adt_build(root), exclave, None)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

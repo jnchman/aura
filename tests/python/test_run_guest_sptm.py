@@ -758,3 +758,20 @@ def test_effective_arm_delay(monkeypatch, capsys, value, seconds):
     else:
         proxy.write32.assert_called_once_with(3, int(value))
         assert f"{seconds} s after setup" in out
+
+
+@pytest.mark.parametrize("name", load_runner().IBOOT_COPIES)
+@pytest.mark.parametrize("bad", [(1, 1), (0, 1), (0x4000, 0), (0x4000,), (0x4000, 1, 2),
+                                 b"bad", ("1", 64), (0x4000, -1), (2**64 - 0x4000, 0x4001)])
+def test_malformed_iboot_copy(name, bad):
+    runner = load_runner()
+    adt = {"/chosen/memory-map": SimpleNamespace(_properties={name: bad})}
+    with pytest.raises(ValueError, match=name):
+        runner.iboot_copies(adt)
+
+
+def test_optional_iboot_copies():
+    runner = load_runner()
+    props = {"SEPFW": (0x4000, 64), "SEPPatches": b"\xff" * 16}
+    assert runner.iboot_copies({"/chosen/memory-map": SimpleNamespace(_properties=props)}) == [
+        ("SEPFW", 0x4000, 64)]
