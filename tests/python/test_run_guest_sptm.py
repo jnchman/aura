@@ -775,3 +775,21 @@ def test_optional_iboot_copies():
     props = {"SEPFW": (0x4000, 64), "SEPPatches": b"\xff" * 16}
     assert runner.iboot_copies({"/chosen/memory-map": SimpleNamespace(_properties=props)}) == [
         ("SEPFW", 0x4000, 64)]
+
+
+def test_strict_policy_refuses_image_changes(monkeypatch):
+    runner = load_runner()
+    for key in list(os.environ):
+        if key.startswith("AURA_"):
+            monkeypatch.delenv(key)
+    sp = dict(patches=[], mte=None)
+    runner.check_strict_policy(sp, {})
+    with pytest.raises(SystemExit, match="strict policy"):
+        runner.check_strict_policy(dict(sp, patches=[1]), {})
+    with pytest.raises(SystemExit, match="strict policy"):
+        runner.check_strict_policy(sp, dict(nvram_mutable=[1]))
+    for key in ("AURA_XNU_TC_FORCE", "AURA_AURACTL_DCC", "AURA_XNU_RO_RELAX"):
+        monkeypatch.setenv(key, "1")
+        with pytest.raises(SystemExit, match="strict policy"):
+            runner.check_strict_policy(sp, {})
+        monkeypatch.delenv(key)

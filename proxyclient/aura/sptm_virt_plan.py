@@ -409,12 +409,21 @@ def adt_set_serial_device(root, node_path, notes):
     notes.append("serial: no /defaults/serial-device or phandle")
 
 
+def _chosen_policy(root):
+    """Snapshot /chosen outside the three maps the planner owns, including property flags."""
+    chosen = adt_find(root, "chosen")
+    maps = ("memory-map", "carveout-memory-map", "exclave-memory-map")
+    return (tuple(tuple(p) for p in chosen.props),
+            tuple(adt_build(k) for k in chosen.kids if k.name() not in maps))
+
+
 def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_actual,
               cmdline="serial=3 -v", trustcache=b"", boot_flags=0, ramdisk_size=0,
               placement_shift=None, blob_base=None, hide_nodes=(), xnu_serial=None,
               drop_props=(), cl4_regions=None, cl4_entry=0, cl4_virt=0,
               exclave_integrity=b"", exclave_trustcache=b"", iboot_copies=None,
-              diag_record=False, os_long_version=None, video=None, chosen_props=None):
+              diag_record=False, os_long_version=None, video=None, chosen_props=None,
+              strict_policy=False, inherited_cmdline=None):
     """Compute the whole iBoot->SPTM handoff.
 
     sptm/txm/xnu are the raw Mach-O files, ``adt`` the live device tree,
@@ -440,6 +449,10 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     ``chosen_props``: root and boot metadata to retarget ({path relative to /chosen: bytes}, see
     CHOSEN_PROPS), for booting a volume group other than the one iBoot booted: on a Mac whose
     Stage 1 lives in a stub volume group, the live tree names the stub's root.
+
+    ``strict_policy``: refuse any non-layout /chosen edits, including policy overrides and
+    synthesized hibernation data. Require the requested command line to match iBoot's
+    ``inherited_cmdline`` or /chosen/boot-args, checking both when available.
     """
     if cl4_regions is not None:
         if not exclave_integrity or not exclave_trustcache:
@@ -450,6 +463,15 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     notes = []
     si, ti, xi = macho_info(sptm), macho_info(txm), macho_info(xnu)
     root, _ = adt_parse(adt)
+    if strict_policy:
+        policy = _chosen_policy(root)
+        args = [v.rstrip(b"\0") for n, v, _ in policy[0] if n == "boot-args"]
+        if inherited_cmdline is not None:
+            args.append(inherited_cmdline.encode() if isinstance(inherited_cmdline, str)
+                        else inherited_cmdline)
+        cmd = cmdline.encode() if isinstance(cmdline, str) else cmdline
+        if not args or b"\0" in cmd or any(value != cmd for value in args):
+            raise ValueError("strict policy: missing or different inherited boot arguments")
     if os_long_version is not None:
         set_os_long_version(root, os_long_version, notes)
     if video is not None:
@@ -461,6 +483,9 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
         adt_set_serial_device(root, xnu_serial, notes)
     if chosen_props:
         adt_set_chosen(root, chosen_props, notes)
+    # Catch requested removals before the legacy edits can recreate a missing property.
+    if strict_policy and _chosen_policy(root) != policy:
+        raise ValueError("strict policy: requested edits would change /chosen")
 
     mm = adt_find(root, MEMORY_MAP_PATH)
 
@@ -965,6 +990,8 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
                                          f"physBase and outside RTBuddySeg")
                     pr[1] = bytes(raw)
 
+    if strict_policy and _chosen_policy(root) != policy:
+        raise ValueError("strict policy: handoff would change /chosen outside the memory maps")
     new_adt = adt_build(root)
     adt_grew = len(new_adt) > len(adt)  # the tree itself, before the page padding below
     # iBoot hands the device tree over as whole 16 KiB pages (the live boot_args length is

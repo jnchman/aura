@@ -489,6 +489,8 @@ def parse_args():
     ap.add_argument("--elf", type=pathlib.Path, default=pathlib.Path("build/aura-raw.elf"),
                     help="aura's raw ELF, for symbols")
     ap.add_argument("--nm", default="llvm-nm", help="an nm that reads the ELF")
+    ap.add_argument("--strict-policy", action="store_true",
+                    help="refuse boot argument changes, non-layout /chosen edits and image patches")
     ap.add_argument("--dry-run", action="store_true", help="plan and print only; write nothing")
     ap.add_argument("--no-enter", action="store_true", help="load and record; do not enter")
     ap.add_argument("--vuart-log", default=os.environ.get("AURA_VUART_LOG"),
@@ -1273,6 +1275,15 @@ def tail_console(iface, secs, idle):
     print("--- tail done ---", flush=True)
 
 
+def check_strict_policy(sp, quirks):
+    if (sp["patches"] or sp["mte"] or any(quirks.get(k) for k in ("nvram_mutable", "rorgn"))
+            or (quirks.get("pac_keys") and not env_on("AURA_XNU_TASK_KEYS"))
+            or (quirks.get("nvram_ro") and not env_on("AURA_SHARE_NVRAM"))
+            or any(env_on(k) for k in ("AURA_XNU_RO_RELAX", "AURA_XNU_TC_FORCE", "AURA_XNU_ENTRY",
+                                       "AURA_AURACTL_DCC", "AURA_SHARE_NVRAM"))):
+        raise SystemExit("strict policy: refusing image patches or policy overrides")
+
+
 def main():
     args = parse_args()
     s2r_arm_seconds()  # Refuse invalid settings before opening the proxy.
@@ -1327,6 +1338,8 @@ def main():
     print(f"SPTM: {len(sp['patches'])} patch sites found"
           + (", MTE tag-storage sequence found" if sp["mte"] else ""))
     xnu_release, quirks = xnu_quirks(images["xnu"])
+    if args.strict_policy:
+        check_strict_policy(sp, quirks)
     if xnu_release:
         print(f"XNU {xnu_release}: hiding " + " ".join(quirks["hide"]))
 
@@ -1408,6 +1421,8 @@ def main():
         images["sptm"], images["txm"], images["xnu"], live_adt,
         dram_base=dram_base, phys_base=phys_base, mem_size=managed_end - phys_base,
         mem_size_actual=ba.mem_size_actual, cmdline=args.bootargs, blob_base=phys_base,
+        strict_policy=args.strict_policy, inherited_cmdline=ba.cmdline if args.strict_policy else None,
+        boot_flags=ba.boot_flags if args.strict_policy else 0,
         trustcache=args.trustcache.read_bytes() if args.trustcache else b"",
         iboot_copies=copies, hide_nodes=hide, diag_record=env_on("AURA_SPTM_DIAG"),
         drop_props=(() if keep_exclaves else ROUTES_PROPS) + ans_drop_props() +
@@ -1419,7 +1434,8 @@ def main():
         if env_on("AURA_KEEP_BOOT_VIDEO") else None, **cl4)
 
     entry, handoff = plan.sptm_entry_pa, plan.boot_args_pa
-    print(f"bootargs: {args.bootargs}")
+    if not args.strict_policy:
+        print(f"bootargs: {args.bootargs}")
     print(f"SPTM load 0x{plan.sptm_pa:x}  entry 0x{entry:x}  boot_args 0x{handoff:x}  "
           f"ADT 0x{plan.adt_pa:x} ({len(plan.adt)} B)")
     print(f"virtBase 0x{plan.virt_base:x}  blob [0x{plan.blob_start:x}, 0x{plan.blob_end:x})")

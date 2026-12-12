@@ -340,3 +340,48 @@ def test_iboot_copy_raw_property_matches_plan():
         with pytest.raises(ValueError, match="SEPFW"):
             synthetic_plan(adt, iboot_copies=copies)
     synthetic_plan(adt, iboot_copies=[("SEPFW", DRAM, 64)])
+
+
+def policy_tree(command=1, mix=0):
+    root, _ = plan_mod.adt_parse(adt_blob())
+    chosen = plan_mod.adt_find(root, "chosen")
+    chosen.props.extend([["boot-args", b"original\0", 0], ["security-mode", bytes(4), 0],
+                         ["boot-command", struct.pack("<I", command), 0],
+                         ["mix-n-match-prevention-status", struct.pack("<I", mix), 0]])
+    chosen.kids.append(node("hibernation"))
+    return root
+
+
+@pytest.mark.parametrize("command,mix", [(4, 0), (1, 1)])
+def test_strict_chosen_preservation(command, mix):
+    adt = plan_mod.adt_build(policy_tree(command, mix))
+    with pytest.raises(ValueError, match="strict policy"):
+        synthetic_plan(adt, strict_policy=True, cmdline="original")
+    # The legacy path still applies its existing transformations.
+    root, _ = plan_mod.adt_parse(synthetic_plan(adt).adt)
+    props = {k: v for k, v, _ in plan_mod.adt_find(root, "chosen").props}
+    assert props["boot-command"] == struct.pack("<I", 1)
+    assert props["mix-n-match-prevention-status"] == bytes(4)
+
+
+@pytest.mark.parametrize("changes", [
+    {"cmdline": "changed"}, {"inherited_cmdline": "different"},
+    {"drop_props": [("/chosen", "security-mode")]},
+    {"chosen_props": {"root-snapshot-name": b"other"}},
+    {"drop_props": [("/chosen", "mix-n-match-prevention-status")]},
+])
+def test_strict_policy_changes(changes):
+    adt = plan_mod.adt_build(policy_tree())
+    with pytest.raises(ValueError, match="strict policy"):
+        synthetic_plan(adt, strict_policy=True, **dict({"cmdline": "original"}, **changes))
+
+
+def test_strict_policy_requires_inherited_inputs():
+    root = policy_tree()
+    adt = plan_mod.adt_build(root)
+    plan = synthetic_plan(adt, strict_policy=True, cmdline="original", inherited_cmdline="original")
+    assert plan_mod._chosen_policy(plan_mod.adt_parse(plan.adt)[0]) == plan_mod._chosen_policy(root)
+    with pytest.raises(ValueError, match="boot arguments"):
+        synthetic_plan(adt_blob(), strict_policy=True)
+    with pytest.raises(ValueError, match="strict policy"):
+        synthetic_plan(adt_blob(), strict_policy=True, cmdline="", inherited_cmdline="")
