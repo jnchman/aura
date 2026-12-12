@@ -684,3 +684,9 @@ def test_parse_tail_options_ignores_unused_idle_when_tail_secs_is_zero():
 
 
 
+
+
+@pytest.mark.parametrize("ic,tc", [(b"", b""), (b"i", b""), (b"", b"t")])
+def test_incomplete_exclave_set(ic, tc):
+    with pytest.raises(SystemExit, match="catalog"):
+        load_runner().exclave_report(None, 0, 0, ic, tc)

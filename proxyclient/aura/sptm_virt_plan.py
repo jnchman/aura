@@ -180,12 +180,15 @@ def adt_find(root, path):
 
 def adt_set_region(node, name, pa, size):
     val = struct.pack("<QQ", pa, size)
-    for p in node.props:
-        if p[0] == name:
-            if len(p[1]) != 16:
-                raise ValueError(f"{name}: expected a 16-byte region property")
-            p[1] = val
-            return False
+    matches = [p for p in node.props if p[0] == name]
+    if len(matches) > 1:
+        raise ValueError(f"{name}: duplicate region property")
+    if matches:
+        p = matches[0]
+        if len(p[1]) != 16:
+            raise ValueError(f"{name}: expected a 16-byte region property")
+        p[1] = val
+        return False
     node.props.append([name, val, 0])
     return True  # inserted: the device tree grew
 
@@ -438,6 +441,12 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     CHOSEN_PROPS), for booting a volume group other than the one iBoot booted: on a Mac whose
     Stage 1 lives in a stub volume group, the live tree names the stub's root.
     """
+    if cl4_regions is not None:
+        if not exclave_integrity or not exclave_trustcache:
+            raise ValueError("cL4 requires both the integrity catalog and the trust cache")
+    elif exclave_integrity or exclave_trustcache:
+        raise ValueError("exclave catalogs require cL4")
+
     notes = []
     si, ti, xi = macho_info(sptm), macho_info(txm), macho_info(xnu)
     root, _ = adt_parse(adt)
@@ -670,8 +679,6 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     if cl4_regions is not None:
         for rn, blob in (("ExclaveOSIntegrityCatalog", exclave_integrity),
                          ("ExclaveOSTrustCache", exclave_trustcache)):
-            if not blob:
-                continue
             total = round_page(len(blob))
             loads.append(Load(rn, head[0], "bytes", total=total, payload=blob))
             cl4_set[rn] = (head[0], len(blob))
@@ -719,8 +726,7 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
         regions["CL4-le"] = cl4_set["CL4-le"]
         regions["CL4-ro"] = cl4_set["CL4-ro"]
         for rn in ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache"):
-            if rn in cl4_set:
-                regions[rn] = cl4_set[rn]
+            regions[rn] = cl4_set[rn]
     else:
         regions["CL4-entry"] = (0, 0)          # required lookup; contributes 0 to the CL4 bias
         regions["CL4-virt"] = (0, 0)           # required lookup; contributes 0 to the CL4 bias
@@ -867,23 +873,23 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     # ExclaveOSTrustCache point at the exic/extc blobs we laid down. bootargstring is an empty
     # string (clears the panic; no arguments requested). Ported from the J700 SPTM emulator's
     # exclaves/adt.py add_exclave_memory_map (origin/J700-eoshv).
-    if cl4_regions is not None and "ExclaveOSIntegrityCatalog" in regions \
-            and "ExclaveOSTrustCache" in regions:
-        if not any(k.name() == "exclave-memory-map" for k in chosen.kids):
-            emm = RawNode()
-            emm.props.append(["name", b"exclave-memory-map\0", 0])
-            for rn in ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache"):
-                pa, size = regions[rn]
-                child = RawNode()
-                child.props.append(["name", rn.encode() + b"\0", 0])
-                child.props.append(["range", struct.pack("<QQ", pa, size), 0])
-                child.props.append(["flags", struct.pack("<I", 0), 0])
-                emm.kids.append(child)
-            chosen.kids.append(emm)
-            notes.append("injected /chosen/exclave-memory-map "
-                         "(ExclaveOSIntegrityCatalog %#x+%#x, ExclaveOSTrustCache %#x+%#x)"
-                         % (*regions["ExclaveOSIntegrityCatalog"],
-                            *regions["ExclaveOSTrustCache"]))
+    if cl4_regions is not None:
+        # The old map refers to iBoot's placement. Publish one map for this blob instead.
+        chosen.kids = [k for k in chosen.kids if k.name() != "exclave-memory-map"]
+        emm = RawNode()
+        emm.props.append(["name", b"exclave-memory-map\0", 0])
+        for rn in ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache"):
+            pa, size = regions[rn]
+            child = RawNode()
+            child.props.append(["name", rn.encode() + b"\0", 0])
+            child.props.append(["range", struct.pack("<QQ", pa, size), 0])
+            child.props.append(["flags", struct.pack("<I", 0), 0])
+            emm.kids.append(child)
+        chosen.kids.append(emm)
+        notes.append("injected /chosen/exclave-memory-map "
+                     "(ExclaveOSIntegrityCatalog %#x+%#x, ExclaveOSTrustCache %#x+%#x)"
+                     % (*regions["ExclaveOSIntegrityCatalog"],
+                        *regions["ExclaveOSTrustCache"]))
         if not any(k.name() == "exclave-misc" for k in chosen.kids):
             misc = RawNode()
             misc.props.append(["name", b"exclave-misc\0", 0])

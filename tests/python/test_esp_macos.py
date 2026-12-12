@@ -21,6 +21,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -44,8 +46,9 @@ def host():
     if _host:
         return _host
     out = Path(tempfile.mkdtemp()) / "esp_plan_host"
-    subprocess.check_call(["clang", "-O1", "-g", "-Wall", "-Wextra", "-Wno-unused-parameter",
-                           "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
+    subprocess.check_call(["clang", "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                           "-Wno-unused-parameter", "-fno-omit-frame-pointer",
+                           "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                            "-DESP_PLAN_HOST", f"-I{REPO}/src", "-o", str(out),
                            str(REPO / "tests/esp_plan_host.c"), str(REPO / "src/sptm_virt_esp_plan.c"),
                            str(REPO / "src/sha256.c")])
@@ -66,7 +69,7 @@ def copies_from(adt):
     return out
 
 
-def c_plan(bundle, adt, lens, tc, copies, video):
+def c_plan(bundle, adt, lens, tc, copies, video, *, error=None):
     d = Path(tempfile.mkdtemp())
     (d / "manifest").write_bytes(bundle.manifest.encode())
     (d / "adt").write_bytes(adt)
@@ -80,6 +83,9 @@ def c_plan(bundle, adt, lens, tc, copies, video):
     r = subprocess.run([host(), "plan", d / "manifest", d / "adt", d / "params", d],
                        capture_output=True, text=True,
                        env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+    if error:
+        assert r.returncode == 1 and r.stdout.startswith("ERR ") and error in r.stdout, r.stdout + r.stderr
+        return
     assert r.returncode == 0, r.stdout + r.stderr
     regions = [(a, int(b, 16), int(c, 16)) for a, b, c in
                (ln.split() for ln in (d / "regions.txt").read_text().splitlines())]
@@ -461,7 +467,10 @@ def test_stage2_macos_aurora_and_legacy_scripts():
 def test_real_plan_matches_python():
     real = _real()
     if not real:
-        return "skipped: real inputs not given"
+        if __name__ == "__main__":
+            return "skipped: real inputs not given"
+        import pytest
+        pytest.skip("real inputs not given")
     (sptm, txm, xnu), tc, adts, ex, love = real
     root = os.environ.get("AURA_ESP_ROOT")
     for adt in adts:
@@ -470,6 +479,44 @@ def test_real_plan_matches_python():
         if root:
             compare(sptm, txm, xnu, tc, adt, ex, love, chosen=esp_macos.root_props(root))
     return None
+
+
+def synthetic_esp():
+    from test_sptm_virt_plan import cl4_inputs, images
+
+    inputs = cl4_inputs()
+    cl4 = SimpleNamespace(regions=inputs["cl4_regions"], payload=bytes(0x14000))
+    exclave = (cl4, inputs["cl4_entry"], inputs["cl4_virt"], inputs["exclave_integrity"],
+               inputs["exclave_trustcache"])
+    files = (*images(), b"tc")
+    lens = dict(zip(("sptm", "txm", "xnu", "tc", "cl4", "exic", "extc"),
+                    map(len, (*files, cl4.payload, *exclave[3:]))))
+    return files, exclave, lens
+
+
+# Synthetic Mach-Os and ADTs have no patch sites or physical debug link.
+@patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))
+@patch.object(esp_macos, "hide_nodes", lambda *_: ([], [1]))
+def test_synthetic_esp_exclave_maps():
+    from test_sptm_virt_plan import adt_blob, check_exclave_map, existing_map
+
+    files, exclave, _ = synthetic_esp()
+    compare(*files, adt_blob(), None, None)
+    check_exclave_map(compare(*files, adt_blob(), exclave, None))
+    for case in ("empty", "partial", "stale", "duplicate"):
+        check_exclave_map(compare(*files, existing_map(case), exclave, None))
+
+
+@patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))
+@patch.object(esp_macos, "hide_nodes", lambda *_: ([], [1]))
+def test_esp_empty_catalogs():
+    from test_sptm_virt_plan import adt_blob
+
+    files, exclave, lens = synthetic_esp()
+    adt = adt_blob()
+    bundle = esp_macos.build(*files, adt, exclave=exclave)
+    for key in ("exic", "extc", "cl4"):
+        c_plan(bundle, adt, dict(lens, **{key: 0}), files[3], [], VIDEO, error="cl4")
 
 
 if __name__ == "__main__":

@@ -571,6 +571,8 @@ def exclave_cl4(plan_mod, bundle, kernel_bytes=None):
 
 
 def exclave_report(bundle, entry, virt, integrity, trustcache):
+    if not integrity or not trustcache:
+        raise SystemExit("cL4 requires both the ExclaveOS integrity catalog and trust cache")
     print(f"exclaves: cL4 bundle 0x{len(bundle.payload):x} entry 0x{entry:x} virt 0x{virt:x}; "
           f"exic 0x{len(integrity):x} extc 0x{len(trustcache):x}; regions "
           + " ".join(f"{k}=0x{v[1]:x}" for k, v in bundle.regions.items())

@@ -403,7 +403,7 @@ struct aw {
     bool bad;
     bool hide_atc[2];
     bool have_mm, have_chosen, have_carve, have24;
-    bool chosen_has[3]; /* hibernation, exclave-memory-map, exclave-misc */
+    bool have_hibernation, have_exclave_misc;
     u8 ph[4];
     bool have_ph;
     u64 old24[2];
@@ -473,6 +473,9 @@ AURA_XTEXT static void adt_name(struct aw *w, u32 off, char *out, u32 cap)
 AURA_XTEXT static bool aw_hidden(struct aw *w, const char *path)
 {
     const struct esp_manifest *m = w->in->m;
+    /* Replace every inherited map with one built from this plan in aw_chosen_kids. */
+    if (m->cl4 && !strcmp(path, "/chosen/exclave-memory-map"))
+        return true;
     for (u32 i = 0; i < m->nhide; i++)
         if (!strcmp(m->hide[i], path))
             return true;
@@ -567,11 +570,9 @@ AURA_XTEXT static int aw_scan(struct aw *w, u32 off, char *path, u32 plen, int d
         memcpy(path + plen + 1, nm, l + 1);
         if (!aw_hidden(w, path)) {
             if (!strcmp(path, "/chosen/hibernation"))
-                w->chosen_has[0] = true;
-            if (!strcmp(path, "/chosen/exclave-memory-map"))
-                w->chosen_has[1] = true;
+                w->have_hibernation = true;
             if (!strcmp(path, "/chosen/exclave-misc"))
-                w->chosen_has[2] = true;
+                w->have_exclave_misc = true;
             if (aw_scan(w, p, path, plen + 1 + l, depth + 1) < 0)
                 return -1;
         }
@@ -640,7 +641,7 @@ AURA_XTEXT static void aw_hdr(struct aw *w, u32 np, u32 nk)
 AURA_XTEXT static u32 aw_chosen_kids(struct aw *w)
 {
     u32 n = 0;
-    if (!w->chosen_has[0]) {
+    if (!w->have_hibernation) {
         aw_hdr(w, 5, 0);
         aw_prop(w, "name", "hibernation", 12, 0);
         for (int i = 0; i < 4; i++) {
@@ -659,20 +660,18 @@ AURA_XTEXT static u32 aw_chosen_kids(struct aw *w)
             tc = &pl->region[i];
     }
     if (w->in->m->cl4 && ic && tc) {
-        if (!w->chosen_has[1]) {
-            aw_hdr(w, 1, 2);
-            aw_prop(w, "name", "exclave-memory-map", 19, 0);
-            const struct esp_region *r[2] = {ic, tc};
-            for (int i = 0; i < 2; i++) {
-                u32 flags = 0;
-                aw_hdr(w, 3, 0);
-                aw_prop(w, "name", r[i]->name, strlen(r[i]->name) + 1, 0);
-                aw_region(w, "range", r[i]->pa, r[i]->size);
-                aw_prop(w, "flags", &flags, 4, 0);
-            }
-            n++;
+        aw_hdr(w, 1, 2);
+        aw_prop(w, "name", "exclave-memory-map", 19, 0);
+        const struct esp_region *r[2] = {ic, tc};
+        for (int i = 0; i < 2; i++) {
+            u32 flags = 0;
+            aw_hdr(w, 3, 0);
+            aw_prop(w, "name", r[i]->name, strlen(r[i]->name) + 1, 0);
+            aw_region(w, "range", r[i]->pa, r[i]->size);
+            aw_prop(w, "flags", &flags, 4, 0);
         }
-        if (!w->chosen_has[2]) {
+        n++;
+        if (!w->have_exclave_misc) {
             aw_hdr(w, 2, 0);
             aw_prop(w, "name", "exclave-misc", 13, 0);
             aw_prop(w, "bootargstring", "", 1, 0);
@@ -727,8 +726,8 @@ AURA_XTEXT static u32 aw_node(struct aw *w, u32 off, char *path, u32 plen, int d
                 if (!strcmp(pl->region[k].name, name))
                     r = k;
             if (r >= 0) {
-                if (len != 16) {
-                    esp_fmt(w->err, sizeof(w->err), "memory-map %s is not 16 bytes", name);
+                if (len != 16 || seen[r]) {
+                    esp_fmt(w->err, sizeof(w->err), "invalid or duplicate memory-map %s", name);
                     w->bad = true;
                 }
                 seen[r] = true;
@@ -885,6 +884,9 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     struct esp_cursor c = {in->dram_base, in->dram_base};
     memset(out, 0, sizeof(*out));
 
+    if (m->cl4 && (!in->file_len[ESP_CL4] || !in->file_len[ESP_EXIC] || !in->file_len[ESP_EXTC]))
+        FAIL("plan: cl4 requires the bundle and both catalogs");
+
     u64 tc_len = in->file_len[ESP_TC] + (in->tc_container ? 0 : 8);
     u64 tc_size = rp(tc_len);
     u64 adt_space = rp(in->adt_len + 0x2000);
@@ -1000,8 +1002,6 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     u64 xpa[2] = {0};
     for (int r = 0; m->cl4 && r < 2; r++) {
         int img = r ? ESP_EXTC : ESP_EXIC;
-        if (!in->file_len[img])
-            continue;
         bad |= esp_load(out, r ? "ExclaveOSTrustCache" : "ExclaveOSIntegrityCatalog", c.head, img,
                         0, in->file_len[img], rp(in->file_len[img]));
         xpa[r] = c.head;
@@ -1036,10 +1036,8 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
             esp_reg(out, "CL4-rx", cl4pa[0], cl4sz[0]) | esp_reg(out, "CL4-rw", cl4pa[2], cl4sz[2]);
         bad |=
             esp_reg(out, "CL4-le", cl4pa[3], cl4sz[3]) | esp_reg(out, "CL4-ro", cl4pa[1], cl4sz[1]);
-        if (xpa[0])
-            bad |= esp_reg(out, "ExclaveOSIntegrityCatalog", xpa[0], in->file_len[ESP_EXIC]);
-        if (xpa[1])
-            bad |= esp_reg(out, "ExclaveOSTrustCache", xpa[1], in->file_len[ESP_EXTC]);
+        bad |= esp_reg(out, "ExclaveOSIntegrityCatalog", xpa[0], in->file_len[ESP_EXIC]);
+        bad |= esp_reg(out, "ExclaveOSTrustCache", xpa[1], in->file_len[ESP_EXTC]);
     } else {
         bad |= esp_reg(out, "CL4-entry", 0, 0) | esp_reg(out, "CL4-virt", 0, 0);
         bad |= esp_reg(out, "CL4-rx", ABSENT, ABSENT) | esp_reg(out, "CL4-ro", ABSENT, ABSENT);

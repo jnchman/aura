@@ -231,15 +231,8 @@ def test_native_layout_copies_iboot_regions():
 
 def test_exclave_layout():
     """With cL4, SPTM gets laid-out CL4 regions and the data window's read-only copy."""
-    sptm, txm, xnu = images()
-    regions = {"CL4-rx": (0, 0x8000), "CL4-rw": (0x8000, 0x4000), "CL4-le": (0xC000, 0x4000),
-               "CL4-ro": (0x10000, 0x4000)}
-    plan = plan_mod.plan_boot(sptm, txm, xnu, adt_blob(), dram_base=DRAM, phys_base=PHYS,
-                              mem_size=END - PHYS, mem_size_actual=0x200000000,
-                              cl4_regions=regions, cl4_entry=0xFFFFFC0000000800,
-                              cl4_virt=0xFFFFFC0000000000, exclave_integrity=b"i" * 0x1234,
-                              exclave_trustcache=b"t" * 0x100)
-    check(plan, sptm, adt_blob())
+    plan = synthetic_plan(adt_blob(), **cl4_inputs())
+    check(plan, images()[0], adt_blob())
     r = plan.regions
     assert r["CL4-entry"] == (0xFFFFFC0000000800, 0) and r["CL4-virt"] == (0xFFFFFC0000000000, 0)
     assert r["CL4-rx"][0] + r["CL4-rx"][1] == r["CL4-ro"][0]  # SPTM wants CL4-ro after CL4-rx
@@ -249,3 +242,77 @@ def test_exclave_layout():
     assert any(ld.what == "CL4-ro (data-window copy)" and ld.pa == le[0] + 0x4000
                for ld in plan.loads)
     assert "ExclaveOSIntegrityCatalog" in r and "ExclaveOSTrustCache" in r
+
+
+def synthetic_plan(adt, **kwargs):
+    return plan_mod.plan_boot(*images(), adt, dram_base=DRAM, phys_base=PHYS, mem_size=END - PHYS,
+                              mem_size_actual=0x200000000, **kwargs)
+
+
+def cl4_inputs():
+    return dict(cl4_regions={"CL4-rx": (0, 0x8000), "CL4-rw": (0x8000, PAGE),
+                             "CL4-le": (0xC000, PAGE), "CL4-ro": (0x10000, PAGE)},
+                cl4_entry=0xFFFFFC0000000800, cl4_virt=0xFFFFFC0000000000,
+                exclave_integrity=b"i" * 0x1234, exclave_trustcache=b"t" * 0x100)
+
+
+def node(name, **props):
+    child = plan_mod.RawNode()
+    child.props = [["name", name.encode() + b"\0", 0]] + [[k, v, 0] for k, v in props.items()]
+    return child
+
+
+CATALOGS = ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache")
+
+
+def existing_map(case):
+    root, _ = plan_mod.adt_parse(adt_blob())
+    chosen = plan_mod.adt_find(root, "chosen")
+    emm = node("exclave-memory-map")
+    chosen.kids.append(emm)
+    if case != "empty":
+        for name in CATALOGS[:1 if case == "partial" else 2]:
+            emm.kids.append(node(name, range=bytes(16), flags=bytes(4)))
+    if case == "duplicate":
+        chosen.kids.append(emm)
+    return plan_mod.adt_build(root)
+
+
+def check_exclave_map(plan):
+    root, _ = plan_mod.adt_parse(plan.adt)
+    chosen = plan_mod.adt_find(root, "chosen")
+    emm, = [child for child in chosen.kids if child.name() == "exclave-memory-map"]
+    mm = plan_mod.adt_find(chosen, "memory-map")
+    assert [child.name() for child in emm.kids] == list(CATALOGS)
+    for child in emm.kids:
+        name = child.name()
+        want = [struct.pack("<QQ", *plan.regions[name])]
+        assert [v for k, v, _ in mm.props if k == name] == want
+        assert [v for k, v, _ in child.props if k == "range"] == want
+
+
+@pytest.mark.parametrize("integrity,trust", [(False, False), (False, True), (True, False), (True, True)])
+def test_cl4_catalog_matrix(integrity, trust):
+    inputs = cl4_inputs()
+    if not integrity:
+        inputs["exclave_integrity"] = b""
+    if not trust:
+        inputs["exclave_trustcache"] = b""
+    if integrity and trust:
+        check_exclave_map(synthetic_plan(adt_blob(), **inputs))
+    else:
+        with pytest.raises(ValueError, match="catalog"):
+            synthetic_plan(adt_blob(), **inputs)
+
+
+@pytest.mark.parametrize("case", ["empty", "partial", "stale", "duplicate"])
+def test_existing_exclave_ranges_match(case):
+    check_exclave_map(synthetic_plan(existing_map(case), **cl4_inputs()))
+
+
+def test_duplicate_catalog_property():
+    root, _ = plan_mod.adt_parse(adt_blob())
+    mm = plan_mod.adt_find(root, "chosen/memory-map")
+    mm.props.extend([[CATALOGS[0], bytes(16), 0]] * 2)
+    with pytest.raises(ValueError, match="duplicate"):
+        synthetic_plan(plan_mod.adt_build(root), **cl4_inputs())
