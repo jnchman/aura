@@ -70,14 +70,13 @@ enum s2r_subpage_owner s2r_subpage_classify(const struct s2r_subpage_map *map,
 }
 
 bool s2r_subpage_dispatch(const struct s2r_subpage_map *map, struct s2r_subpage_access access,
-                          s2r_subpage_handler guard, s2r_subpage_handler observe, void *ctx)
+                          s2r_subpage_handler observe, void *ctx)
 {
-    switch (s2r_subpage_classify(map, access)) {
-        case S2R_SUBPAGE_WDT:
-            return guard && guard(ctx, &access);
-        case S2R_SUBPAGE_PMGR:
-            return observe && observe(ctx, &access);
-        default:
-            return false;
-    }
+    /* No qualified watchdog emulation or write policy yet. Keep the guard
+     * here so even an accepting observer cannot override a veto. */
+    if (!observe || !ctx || access.write || access.bytes != sizeof(u32) || (access.ipa & 3))
+        return false;
+    if (s2r_subpage_classify(map, access) != S2R_SUBPAGE_PMGR)
+        return false;
+    return observe(ctx, &access);
 }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Exercise the standalone J516C router with a byte oracle and no hardware."""
+"""Exercise the standalone J516C classifier and offline guard with a byte oracle and no hardware."""
 
 from pathlib import Path
 import subprocess
@@ -32,29 +32,18 @@ static const struct s2r_subpage_map map = {{BANK, SIZE}, guards, 5};
 
 struct probe {
     struct s2r_subpage_access expected;
-    unsigned guarded, observed;
+    unsigned observed;
     bool succeed;
 };
-
-static bool record(struct probe *p, const struct s2r_subpage_access *a)
-{
-    assert(a->ipa == p->expected.ipa && a->next_page == p->expected.next_page);
-    assert(a->bytes == p->expected.bytes && a->write == p->expected.write);
-    return p->succeed;
-}
-
-static bool guard(void *ctx, const struct s2r_subpage_access *a)
-{
-    struct probe *p = ctx;
-    p->guarded++;
-    return record(p, a);
-}
 
 static bool observe(void *ctx, const struct s2r_subpage_access *a)
 {
     struct probe *p = ctx;
+    assert(p);
     p->observed++;
-    return record(p, a);
+    assert(a->ipa == p->expected.ipa && a->next_page == p->expected.next_page);
+    assert(a->bytes == p->expected.bytes && a->write == p->expected.write);
+    return p->succeed;
 }
 
 static void check(const struct s2r_subpage_map *m, struct s2r_subpage_access a,
@@ -62,10 +51,9 @@ static void check(const struct s2r_subpage_map *m, struct s2r_subpage_access a,
 {
     struct probe p = {.expected = a, .succeed = true};
     assert(s2r_subpage_classify(m, a) == want);
-    bool ok = s2r_subpage_dispatch(m, a, guard, observe, &p);
-    assert(ok == (want != S2R_SUBPAGE_REFUSE));
-    assert(p.guarded == (want == S2R_SUBPAGE_WDT));
-    assert(p.observed == (want == S2R_SUBPAGE_PMGR));
+    bool allowed = want == S2R_SUBPAGE_PMGR && !a.write && a.bytes == 4 && a.ipa % 4 == 0;
+    assert(s2r_subpage_dispatch(m, a, observe, &p) == allowed);
+    assert(p.observed == allowed);
 }
 
 /* Independent byte oracle for well-formed operations, including noncontiguous
@@ -116,9 +104,8 @@ static void split(bool write)
                 }
 }
 
-static void inventory(void)
+static void inventory(struct s2r_subpage_access a)
 {
-    struct s2r_subpage_access a = {BANK + 0x40008, 0, 4, true};
     check(NULL, a, S2R_SUBPAGE_REFUSE);
     struct s2r_subpage_map m = map;
     m.guards = NULL;
@@ -155,7 +142,7 @@ static void invalid(bool write)
         {0x2a05c4000ULL, 0, 4, write}, /* timer */
         {UINT64_MAX - 1, BANK, 4, write}, {BANK, 0, 0, write},
         {BANK, 0, 3, write}, {BANK, 0, 128, write}, {BANK, 0, UINT_MAX, write},
-        {BANK, BANK, 1, write}, {BANK + 4095, 0, 2, write},
+        {BANK, BANK, 1, write}, {BANK, BANK, 4, write}, {BANK + 4095, 0, 2, write},
         {BANK + 4095, BANK + 1, 2, write}, {BANK + 4095, BANK - PAGE, 2, write},
         {BANK + 4095, UINT64_MAX - 4095, 64, write},
     };
@@ -165,25 +152,77 @@ static void invalid(bool write)
 
 static void failure(bool write)
 {
-    struct s2r_subpage_access w = {BANK + 0x4000b, 0, 4, write};
+    struct s2r_subpage_access w = {BANK + 0x5401c, 0, 4, write};
     struct s2r_subpage_access p = {BANK + 0x40010, 0, 4, write};
-    struct probe probe = {.expected = w};
-    assert(!s2r_subpage_dispatch(&map, w, NULL, observe, &probe));
-    assert(!s2r_subpage_dispatch(&map, p, guard, NULL, &probe));
-    assert(!probe.guarded && !probe.observed);
-    assert(!s2r_subpage_dispatch(&map, w, guard, observe, &probe));
-    assert(probe.guarded == 1 && !probe.observed);
-    probe.expected = p;
-    assert(!s2r_subpage_dispatch(&map, p, guard, observe, &probe));
-    assert(probe.guarded == 1 && probe.observed == 1);
+    struct probe probe = {.expected = p};
+    assert(!s2r_subpage_dispatch(&map, w, NULL, &probe));
+    assert(!s2r_subpage_dispatch(&map, p, NULL, &probe));
+    assert(!s2r_subpage_dispatch(&map, w, observe, NULL));
+    assert(!s2r_subpage_dispatch(&map, p, observe, NULL));
+    assert(!s2r_subpage_dispatch(&map, w, observe, &probe));
+    assert(!probe.observed);
+    assert(!s2r_subpage_dispatch(&map, p, observe, &probe));
+    assert(probe.observed == !write); /* A refusing observer gets no retry. */
+}
+
+/* A deliberately permissive mock bus. Model the targeted word and the
+ * pending data in the context. The guard must never need either value. */
+struct bus {
+    u32 word, data;
+    unsigned reads, writes;
+};
+
+static bool transfer(void *ctx, const struct s2r_subpage_access *a)
+{
+    struct bus *b = ctx;
+    if (a->write) {
+        b->writes++;
+        b->word = b->data;
+    } else {
+        b->reads++;
+        b->data = b->word;
+    }
+    return true;
+}
+
+static void watchdog(void)
+{
+    /* Include primary count/alarm/control, WD2 count/bite/bark/control,
+     * unknown words and all four standalone registers (including reconfig). */
+    const u32 patterns[] = {0, 1, 2, 4, 0x10, 0x30, UINT32_MAX, 0xaaaaaaaa, 0x55555555};
+    for (size_t i = 0; i < map.count; i++)
+        for (u64 off = 0; off < guards[i].size; off += 4)
+            for (size_t j = 0; j < sizeof(patterns) / sizeof(patterns[0]); j++) {
+                struct s2r_subpage_access a = {guards[i].base + off, 0, 4, true};
+                struct bus b = {.word = ~patterns[j], .data = patterns[j]};
+                assert(!s2r_subpage_dispatch(&map, a, transfer, &b));
+                a.write = false;
+                assert(!s2r_subpage_dispatch(&map, a, transfer, &b));
+                assert(!b.reads && !b.writes);
+                assert(b.word == ~patterns[j] && b.data == patterns[j]);
+            }
+
+    /* Positive controls. The mock can change state, and a PMGR read next
+     * to two adjacent watchdog words reaches that same mock exactly once. */
+    struct bus b = {.word = 4};
+    struct s2r_subpage_access a = {BANK + 0x5401c, 0, 4, true};
+    assert(transfer(&b, &a) && b.writes == 1 && b.word == 0);
+    b.word = 123;
+    a = (struct s2r_subpage_access){BANK + 0x40010, 0, 4, false};
+    assert(s2r_subpage_dispatch(&map, a, transfer, &b));
+    assert(b.reads == 1 && b.writes == 1 && b.data == 123);
 }
 
 int main(int argc, char **argv)
 {
     assert(argc == 3);
     bool write = !strcmp(argv[2], "write");
-    if (!strcmp(argv[1], "inventory"))
-        inventory();
+    if (!strcmp(argv[1], "inventory")) {
+        inventory((struct s2r_subpage_access){BANK + 0x40008, 0, 4, true});
+        /* Prove bad inventory also blocks an otherwise permitted PMGR read. */
+        inventory((struct s2r_subpage_access){BANK + 0x40010, 0, 4, false});
+    } else if (!strcmp(argv[1], "watchdog"))
+        watchdog();
     else if (!strcmp(argv[1], "split"))
         split(write);
     else if (!strcmp(argv[1], "invalid"))
@@ -218,3 +257,7 @@ def test_routing(router, direction, case):
 
 def test_guard_inventory(router):
     subprocess.run([router, "inventory", "write"], check=True, timeout=30)
+
+
+def test_watchdog_has_no_bus_effects(router):
+    subprocess.run([router, "watchdog", "write"], check=True, timeout=30)

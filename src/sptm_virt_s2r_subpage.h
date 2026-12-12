@@ -32,14 +32,16 @@ enum s2r_subpage_owner {
     S2R_SUBPAGE_PMGR,
 };
 
+/* Ownership alone never authorizes an access. */
 enum s2r_subpage_owner s2r_subpage_classify(const struct s2r_subpage_map *map,
                                             struct s2r_subpage_access access);
 
-/* Dispatch the entire operation once. The guard must withhold unsupported
- * widths and never disarm the watchdog. The observer must retain strict
- * capture checks. A false result is terminal, including callback failure. */
+/* Offline guard. Withhold all watchdog accesses and all writes, regardless
+ * of data. Only aligned PMGR word reads may reach the offline observer.
+ * Both observer and context are required. Refusal is terminal, including
+ * observer failure. Never retry through a hardware or legacy handler. */
 typedef bool (*s2r_subpage_handler)(void *ctx, const struct s2r_subpage_access *access);
 bool s2r_subpage_dispatch(const struct s2r_subpage_map *map, struct s2r_subpage_access access,
-                          s2r_subpage_handler guard, s2r_subpage_handler observe, void *ctx);
+                          s2r_subpage_handler observe, void *ctx);
 
 #endif
