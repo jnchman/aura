@@ -43,7 +43,7 @@ Environment (all optional; 1 enables a switch):
   AURA_S2R_CRUMBS=<mask>   T8142 GO: note steps in PMU scratch (0x830d..0x8311), which a reset
                            keeps; bits as in sptm_virt_s2r.c (s2r_crumb)
   AURA_S2R_WIN=<b>,<a>     after a wake, dump b records before the first commit and a after
-  AURA_S2R_ARM_S=<s>       arm the sleep rules s seconds after setup (default 45)
+  AURA_S2R_ARM_S=<s>       arm the sleep rules s seconds after setup (0 selects the default 45)
   AURA_S2R_EXTRA=<mask>    stop mode: also hook 1 the MCC, 2 aon-ptd, 4 other coprocessor mailboxes
   AURA_S2R_PROBE=<a,...>   read up to four registers at the wake (bit 63: 64-bit read)
   AURA_S2R_PROBE_AT=<a>    take the AURA_S2R_PROBE reads after the guest's first write to a
@@ -839,7 +839,17 @@ def debug_port(adt, proxy_phy=0, port=None):
     return [_u32(nodes[h]["AAPL,phandle"]) for h in phys], tuple(sorted(out))
 
 
+def s2r_arm_seconds():
+    if not os.environ.get("AURA_S2R_ARM_S"):
+        return None
+    seconds = env_int("AURA_S2R_ARM_S")
+    if not 0 <= seconds < 1 << 32:
+        raise ValueError("AURA_S2R_ARM_S must fit an unsigned 32-bit value")
+    return seconds
+
+
 def configure(p, sym, plan, adt, ctl_cookie=0):
+    arm_s = s2r_arm_seconds()
     p.write64(sym["sptm_virt_diag_pa"], plan.diag_pa)
     if plan.diag_pa:
         print(f"SPTM diagnostic record at 0x{plan.diag_pa:x}")
@@ -919,9 +929,10 @@ def configure(p, sym, plan, adt, ctl_cookie=0):
         p.write32(sym["sptm_virt_s2r_win"], b)
         p.write32(sym["sptm_virt_s2r_win"] + 4, a)
         print("after-wake dump window: %d records before the first commit, %d after" % (b, a))
-    if os.environ.get("AURA_S2R_ARM_S"):
-        p.write32(sym["sptm_virt_s2r_arm_s"], env_int("AURA_S2R_ARM_S"))
-        print("S2R sleep rules armed", os.environ["AURA_S2R_ARM_S"], "s after setup")
+    if arm_s is not None:
+        p.write32(sym["sptm_virt_s2r_arm_s"], arm_s)
+        # S2R_ARM_AFTER_S in sptm_virt_s2r.c treats zero as the firmware default.
+        print("S2R sleep rule delay:", arm_s or 45, "s after setup")
     if os.environ.get("AURA_S2R_EXTRA"):
         p.write32(sym["sptm_virt_s2r_extra"], env_int("AURA_S2R_EXTRA"))
         print("extra stop-mode trace blocks, mask", os.environ["AURA_S2R_EXTRA"])
@@ -1255,6 +1266,7 @@ def tail_console(iface, secs, idle):
 
 def main():
     args = parse_args()
+    s2r_arm_seconds()  # Refuse invalid settings before opening the proxy.
     unknown = sorted(k for k in os.environ if k.startswith("AURA_") and k not in KNOWN_ENV)
     if unknown:
         print("not run_guest_sptm.py switches, ignored:", " ".join(unknown))

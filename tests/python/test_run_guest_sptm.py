@@ -683,9 +683,6 @@ def test_parse_tail_options_ignores_unused_idle_when_tail_secs_is_zero():
         runner.parse_tail_options({"AURA_TAIL_SECS": "15", "AURA_TAIL_IDLE": "not-a-number"})
 
 
-
-
-
 @pytest.mark.parametrize("ic,tc", [(b"", b""), (b"i", b""), (b"", b"t")])
 def test_incomplete_exclave_set(ic, tc):
     with pytest.raises(SystemExit, match="catalog"):
@@ -735,3 +732,29 @@ int main(void)
     return 0;
 }
 """)
+
+
+@pytest.mark.parametrize("value,seconds", [(None, None), ("0", 45), ("1", 1), ("45", 45),
+                                           ("-1", None), ("4294967296", None)])
+def test_effective_arm_delay(monkeypatch, capsys, value, seconds):
+    runner = load_runner()
+    for key in list(os.environ):
+        if key.startswith("AURA_"):
+            monkeypatch.delenv(key)
+    if value is not None:
+        monkeypatch.setenv("AURA_S2R_ARM_S", value)
+    proxy = MagicMock()
+    sym = {"sptm_virt_diag_pa": 1, "sptm_virt_config": 2, "sptm_virt_s2r_arm_s": 3}
+    if value is not None and seconds is None:
+        with pytest.raises(ValueError, match="AURA_S2R_ARM_S"):
+            runner.configure(proxy, sym, SimpleNamespace(diag_pa=0), b"")
+        assert not proxy.mock_calls
+        return
+    runner.configure(proxy, sym, SimpleNamespace(diag_pa=0), b"")
+    out = capsys.readouterr().out
+    if value is None:
+        proxy.write32.assert_not_called()
+        assert "sleep rules" not in out
+    else:
+        proxy.write32.assert_called_once_with(3, int(value))
+        assert f"{seconds} s after setup" in out
