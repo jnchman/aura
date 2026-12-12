@@ -113,6 +113,7 @@ struct cpu_info {
     u8 core;
     u32 reg;
     u64 impl_reg;
+    u32 start_mask;
 };
 
 static bool smp_initialized = false;
@@ -838,8 +839,51 @@ void smp_secondary_prep_el3(void)
     return;
 }
 
+/*
+ * pmgr1,t6031 describes three physical banks in "clusters": first bit in the high half,
+ * number of cores in the low half. A fused core leaves a hole in the bank. Never derive
+ * a start/stop bit from the position of a CPU in the list of surviving cores.
+ */
+static bool smp_init_cpu_start_bits(int pmgr)
+{
+    if (!adt_is_compatible(adt, pmgr, "pmgr1,t6031"))
+        return chip_id != T6031; /* The four-core fallback aliases two P clusters here. */
+
+    u32 clusters[3];
+    if (ADT_GETPROP_ARRAY(adt, pmgr, "clusters", clusters) != sizeof(clusters))
+        return false;
+
+    u32 next = 0;
+    for (size_t i = 0; i < ARRAY_SIZE(clusters); i++) {
+        u32 first = clusters[i] >> 16, count = clusters[i] & 0xffff;
+        if (first != next || !count || count > 32 - next)
+            return false;
+        next += count;
+    }
+
+    u32 used = 0;
+    for (int i = 0; i < MAX_CPUS; i++) {
+        struct cpu_info *cpu = &cpu_info[i];
+        if (!cpu->valid)
+            continue;
+        if (cpu->die || cpu->cluster >= ARRAY_SIZE(clusters))
+            return false;
+        u32 bank = clusters[cpu->cluster];
+        if (cpu->core >= (bank & 0xffff))
+            return false;
+        cpu->start_mask = BIT((bank >> 16) + cpu->core);
+        if (used & cpu->start_mask)
+            return false;
+        used |= cpu->start_mask;
+    }
+    return true;
+}
+
 static u32 cpu_start_bit(int index, const struct cpu_info *cpu)
 {
+    if (cpu->start_mask)
+        return cpu->start_mask;
+
     /* T8142 has six E cores followed by four P cores, not four-core banks. */
     if (chip_id == T8142)
         return BIT(index);
@@ -929,7 +973,7 @@ static int smp_start_cpu(int index, const struct cpu_info *cpu)
     write32(start_base + 0x4, cpu_start_bit(index, cpu));
 
     // Actually start the core
-    write32(start_base + 0x8 + 4 * cpu->cluster, 1 << cpu->core);
+    write32(start_base + 0x8 + 4 * cpu->cluster, 1u << cpu->core);
 
     for (i = 0; i < 2000; i++) {
         sysop("dmb ld");
@@ -1117,7 +1161,8 @@ int smp_init(void)
     u64 pmgr_reg;
     u64 cpu_start_off;
 
-    if (pmgr_adt_path_offset_trace(adt, pmgr_path) < 0) {
+    int pmgr = pmgr_adt_path_offset_trace(adt, pmgr_path);
+    if (pmgr < 0) {
         printf("Error getting %s node\n", pmgr_name);
         return -1;
     }
@@ -1292,6 +1337,12 @@ int smp_init(void)
             smp_reset_stacks[i].mpidr = (reg & 0xFFFFFF) | (cpu_info[i].cluster ? BIT(16) : 0);
             smp_reset_stacks[i].stack = secondary_stack_top(i);
         }
+    }
+
+    /* Both start and stop require smp_initialized. Reject the entire map before either. */
+    if (!smp_init_cpu_start_bits(pmgr)) {
+        printf("SMP: invalid PMGR CPU start bits\n");
+        return -1;
     }
 
     if (chip_id == T8142)
