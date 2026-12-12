@@ -690,3 +690,48 @@ def test_parse_tail_options_ignores_unused_idle_when_tail_secs_is_zero():
 def test_incomplete_exclave_set(ic, tc):
     with pytest.raises(SystemExit, match="catalog"):
         load_runner().exclave_report(None, 0, 0, ic, tc)
+
+
+def test_world_history_all_t6031_cpus(tmp_path):
+    from test_smp_timeouts import compile_and_run
+
+    source = (REPO / "src/sptm_virt_cl4.c").read_text()
+    header = (REPO / "src/sptm_virt_priv.h").read_text()
+    events = header[header.index("enum {\n    SPTM_WEV_GERET"):header.index("void sptm_virt_world_arm")]
+    history = source[source.index("#define WORLD_HIST "):source.index("#define CL4_STR2")]
+    compile_and_run(tmp_path, "world_history", r"""
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define MAX_CPUS 64
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define mrs(reg) 1000000UL
+static int current, count;
+#define smp_id() current
+#define sptm_world_flag(cpu) 0
+static struct sptm_world_cpu { unsigned world, seq; u64 host_vbar_gl12; } sptm_world[MAX_CPUS];
+static int debug_printf(const char *fmt, ...) { count++; return 0; }
+""" + events + history + r"""
+int main(void)
+{
+    for (current = 0; current < 16; current++)
+        for (int i = 0; i < 65; i++)
+            sptm_virt_world_ev(SPTM_WEV_GEXIT, current, i);
+    for (current = 0; current < 16; current++) {
+        count = 0;
+        sptm_virt_world_ring(current, 65, debug_printf);
+        if (count != 64) {
+            fprintf(stderr, "CPU %d retained %d of 64 events\n", current, count);
+            return 1;
+        }
+        count = 0;
+        sptm_virt_world_dump();
+        if (count != 64)
+            return 1;
+    }
+    return 0;
+}
+""")

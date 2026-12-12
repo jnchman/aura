@@ -177,7 +177,7 @@ bool sptm_virt_in_cl4(void)
  * console drops lines under load, so a ring printed once at the mismatch is the record.
  */
 #define WORLD_HIST      64
-#define WORLD_HIST_CPUS 12 /* aura's image must end below iBoot's SEPFW: keep .bss small */
+#define WORLD_HIST_CPUS 16 /* Cover T6031 without reserving rings for all MAX_CPUS. */
 struct world_ev {
     u64 a, b;
     u32 t; /* CNTPCT, low half: deltas within ~178 s */
