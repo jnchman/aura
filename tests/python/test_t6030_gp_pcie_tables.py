@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only OR MIT
-"""T6030 GP PCIe: the ADT's /arm-io/apcie tables go onto the DT host, whole or not at all."""
+"""M3 GP PCIe tables are published atomically from the matching ADT host."""
 from pathlib import Path
 import subprocess
 
@@ -35,17 +35,18 @@ static int adt_token;
 static void *adt = &adt_token;
 static const char *compat = "apcie,t6030";
 static const char *missing;            /* a table the ADT lacks */
+static bool max_host;                  /* J516c uses apcie0 and a separate GE window */
 static bool core_name;                 /* the CIO3 PLL table under its older name */
 static u32 far_offset;                 /* a record offset to put in the phy table */
-static const u64 regs[][2] = {
+static u64 regs[][2] = {
     {0x580000000, 0x10000000}, {0x591000000, 0x4000}, {0x59e004000, 0xc000},
     {0x59e040000, 0x40000}, {0x59c000000, 0x8000}, {0x59e08a200, 0x4000},
-    {0x59e088000, 0x4000},
+    {0x59e088000, 0x4000}, {0, 0},
 };
 static struct rec one[1], two[2];
 static int adt_path_offset(const void *a, const char *path)
 {
-    return !strcmp(path, "/arm-io/apcie") ? 1 : !strcmp(path, "/arm-io/ans") ? 2 : -1;
+    return !strcmp(path, max_host ? "/arm-io/apcie0" : "/arm-io/apcie") ? 1 : !strcmp(path, "/arm-io/ans") ? 2 : -1;
 }
 static int adt_path_offset_trace(const void *a, const char *path, int *offsets)
 {
@@ -63,6 +64,8 @@ static const void *adt_getprop(const void *a, int node, const char *name, u32 *l
         return NULL;
     if (!strcmp(name, core_name ? "apcie-cio3pll-tunables" : "apcie-cio3pllcore-tunables"))
         return NULL;
+    if (max_host && (!strcmp(name, "apcie-phy-tunables") || !strcmp(name, "apcie-axi2af-tunables")))
+        return NULL;
     if (strncmp(name, "apcie-", 6) || !strstr(name, "-tunables"))
         return NULL;
     if (!strcmp(name, "apcie-phy-tunables")) {
@@ -75,6 +78,8 @@ static const void *adt_getprop(const void *a, int node, const char *name, u32 *l
     one[0] = (struct rec){0x0, 4, 0x3e0, 0x220};
     if (len)
         *len = sizeof(one);
+    if (max_host && !strcmp(name, "apcie-gp-axi2af-tunables"))
+        one[0].value = 0x180;
     return one;
 }
 static int adt_get_reg(const void *a, int *path, const char *prop, int idx, u64 *addr, u64 *size)
@@ -105,7 +110,8 @@ static void setup(void *dt, int nwin, bool moved)
     assert(!fdt_setprop_u32(dt, 0, "#address-cells", 2));
     assert(!fdt_setprop_u32(dt, 0, "#size-cells", 2));
     int host = fdt_add_subnode(dt, 0, "pcie");
-    assert(host >= 0 && !fdt_setprop_string(dt, host, "compatible", "apple,t6030-pcie"));
+    assert(host >= 0 && !fdt_setprop_string(dt, host, "compatible",
+                                            max_host ? "apple,t6031-pcie" : "apple,t6030-pcie"));
     for (int i = 0; i < nwin; i++) {
         fdt64_t cells[2];
         fdt64_st(&cells[0], dtreg[i][0] + (moved && i == 8 ? 0x4000 : 0));
@@ -124,7 +130,7 @@ static int published(void *dt)
     return n;
 }
 
-static void reset(void) { compat = "apcie,t6030"; missing = NULL; core_name = false; far_offset = 0; }
+static void reset(void) { compat = "apcie,t6030"; missing = NULL; max_host = false; core_name = false; far_offset = 0; }
 
 int main(void)
 {
@@ -173,6 +179,22 @@ int main(void)
     setup(dt, 9, false);
     memcpy(before, dt, sizeof(dt));
     assert(pcie_apcie_tables_fdt(dt, sizeof(dt)) == 0 && !memcmp(before, dt, sizeof(dt)));
+
+    /* J516c: GE is deliberately populated with a different value (0x220 vs GP 0x180). */
+    reset();
+    max_host = core_name = true;
+    compat = "apcie,t6031";
+    memcpy(regs[7], regs[6], sizeof(regs[7]));
+    memcpy(regs[6], regs[5], sizeof(regs[6]));
+    regs[5][0] = 0x169c000000;
+    setup(dt, 8, false); /* no phy-block, and no generic PHY table in the ADT */
+    assert(!pcie_apcie_tables_fdt(dt, sizeof(dt)) && published(dt) == 5);
+    const fdt32_t *axi = fdt_getprop(dt, fdt_path_offset(dt, "/pcie"), props[0], &len);
+    assert(axi && len == 12 && fdt32_to_cpu(axi[2]) == 0x180);
+    missing = "apcie-gp-axi2af-tunables";
+    setup(dt, 8, false);
+    memcpy(before, dt, sizeof(dt));
+    assert(!pcie_apcie_tables_fdt(dt, sizeof(dt)) && !memcmp(before, dt, sizeof(dt)));
 
     puts("T6030 GP OK");
     return 0;
