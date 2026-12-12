@@ -48,6 +48,7 @@ L2_INDEX_MASK = (1 << 36) - 1
 MIN_PLACEMENT_SHIFT = 0x2000000  # the smallest phys slide in front of TXM that boots
 BLOCK = 0x2000000  # SPTM maps its window in 32 MiB blocks
 MEMORY_MAP_PATH = "chosen/memory-map"
+EXCLAVE_CATALOGS = ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache")
 ABSENT = 0xFFFFFFFFFFFFFFFF  # an absent memory-map region ({ABSENT, ABSENT})
 OS_LOG_SEGMENT = 0xA  # segment-ranges flags of a coprocessor's __OS_LOG buffer
 
@@ -702,8 +703,7 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
 
     # ExclaveOS integrity catalog + trust cache: named blobs (not image regions), at the tail.
     if cl4_regions is not None:
-        for rn, blob in (("ExclaveOSIntegrityCatalog", exclave_integrity),
-                         ("ExclaveOSTrustCache", exclave_trustcache)):
+        for rn, blob in zip(EXCLAVE_CATALOGS, (exclave_integrity, exclave_trustcache)):
             total = round_page(len(blob))
             loads.append(Load(rn, head[0], "bytes", total=total, payload=blob))
             cl4_set[rn] = (head[0], len(blob))
@@ -770,9 +770,11 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
         regions["CL4-rw"] = cl4_set["CL4-rw"]
         regions["CL4-le"] = cl4_set["CL4-le"]
         regions["CL4-ro"] = cl4_set["CL4-ro"]
-        for rn in ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache"):
+        for rn in EXCLAVE_CATALOGS:
             regions[rn] = cl4_set[rn]
     else:
+        # No catalog loads back these inherited iBoot ranges.
+        mm.props = [prop for prop in mm.props if prop[0] not in EXCLAVE_CATALOGS]
         regions["CL4-entry"] = (0, 0)          # required lookup; contributes 0 to the CL4 bias
         regions["CL4-virt"] = (0, 0)           # required lookup; contributes 0 to the CL4 bias
         regions["CL4-rx"] = (ABSENT, ABSENT)   # absent sentinel: CL4 bias = -1 -> SK bootstrap skipped
@@ -918,12 +920,12 @@ def plan_boot(sptm, txm, xnu, adt, *, dram_base, phys_base, mem_size, mem_size_a
     # ExclaveOSTrustCache point at the exic/extc blobs we laid down. bootargstring is an empty
     # string (clears the panic; no arguments requested). Ported from the J700 SPTM emulator's
     # exclaves/adt.py add_exclave_memory_map (origin/J700-eoshv).
+    # Discard all iBoot maps. Only a planned cL4 gets a replacement.
+    chosen.kids = [k for k in chosen.kids if k.name() != "exclave-memory-map"]
     if cl4_regions is not None:
-        # The old map refers to iBoot's placement. Publish one map for this blob instead.
-        chosen.kids = [k for k in chosen.kids if k.name() != "exclave-memory-map"]
         emm = RawNode()
         emm.props.append(["name", b"exclave-memory-map\0", 0])
-        for rn in ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache"):
+        for rn in EXCLAVE_CATALOGS:
             pa, size = regions[rn]
             child = RawNode()
             child.props.append(["name", rn.encode() + b"\0", 0])

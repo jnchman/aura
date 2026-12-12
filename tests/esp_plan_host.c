@@ -3,6 +3,7 @@
  * Host driver for src/sptm_virt_esp_plan.c and src/sha256.c (tests/python/test_esp_macos.py).
  *
  *   esp_plan_host sha256 <file>
+ *   esp_plan_host parse <manifest>
  *   esp_plan_host plan <manifest> <adt> <params> <outdir>
  *
  * params: one "key value..." per line (dram_base, phys_base, mem_size, mem_size_actual,
@@ -55,7 +56,8 @@ int main(int argc, char **argv)
         printf("\n");
         return 0;
     }
-    if (argc != 6 || strcmp(argv[1], "plan"))
+    bool parse_only = argc == 3 && !strcmp(argv[1], "parse");
+    if (!parse_only && (argc != 6 || strcmp(argv[1], "plan")))
         return 2;
     static struct esp_manifest m;
     static struct esp_plan pl;
@@ -63,12 +65,14 @@ int main(int argc, char **argv)
     char err[256] = {0};
     u64 mlen, alen, plen;
     char *mt = slurp(argv[2], &mlen);
-    u8 *adt = slurp(argv[3], &alen);
-    char *params = slurp(argv[4], &plen);
     if (esp_manifest_parse(&m, mt, mlen, err, sizeof(err))) {
         printf("ERR %s\n", err);
         return 1;
     }
+    if (parse_only)
+        return 0;
+    u8 *adt = slurp(argv[3], &alen);
+    char *params = slurp(argv[4], &plen);
     static const char *const ids[ESP_NIMG] = {"sptm", "txm", "xnu", "tc", "cl4", "exic", "extc"};
     in.m = &m;
     in.adt = adt;

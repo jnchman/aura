@@ -263,6 +263,7 @@ def node(name, **props):
 
 
 CATALOGS = ("ExclaveOSIntegrityCatalog", "ExclaveOSTrustCache")
+INHERITED_CASES = ("empty", "partial", "stale", "duplicate", "integrity", "trust")
 
 
 def existing_map(case):
@@ -276,6 +277,45 @@ def existing_map(case):
     if case == "duplicate":
         chosen.kids.append(emm)
     return plan_mod.adt_build(root)
+
+
+def disabled_adt(case):
+    # Include properties without a map, a map without properties, and both together.
+    blob = adt_blob() if case in ("integrity", "trust") else existing_map(case)
+    root, _ = plan_mod.adt_parse(blob)
+    mm = plan_mod.adt_find(root, "chosen/memory-map")
+    for prop in mm.props:
+        if prop[0] in ("CL4-entry", "CL4-virt", "CL4-rx", "CL4-ro"):
+            prop[1] = struct.pack("<QQ", DRAM, PAGE)
+    names = {"empty": (), "partial": CATALOGS[:1], "integrity": CATALOGS[:1],
+             "trust": CATALOGS[1:], "duplicate": CATALOGS * 2}.get(case, CATALOGS)
+    mm.props.extend([name, struct.pack("<QQ", DRAM, 64), 0] for name in names)
+    return plan_mod.adt_build(root)
+
+
+def check_disabled_plan(plan):
+    root, _ = plan_mod.adt_parse(plan.adt)
+    chosen = plan_mod.adt_find(root, "chosen")
+    mm = plan_mod.adt_find(chosen, "memory-map")
+    assert not any(k in CATALOGS for k in plan.regions)
+    assert not any(ld.what in CATALOGS or ld.image == "cl4" for ld in plan.loads)
+    for name in ("CL4-entry", "CL4-virt", "CL4-rx", "CL4-ro"):
+        value = 0 if name in ("CL4-entry", "CL4-virt") else plan_mod.ABSENT
+        assert plan.regions[name] == (value, value)
+        assert [v for k, v, _ in mm.props if k == name] == [struct.pack("<QQ", value, value)]
+    assert not [k for k, _, _ in mm.props if k in CATALOGS]
+    assert not [k for k in chosen.kids if k.name() == "exclave-memory-map"]
+
+
+@pytest.mark.parametrize("case", INHERITED_CASES)
+def test_disabled_exclave_adt(case):
+    check_disabled_plan(synthetic_plan(disabled_adt(case)))
+
+
+@pytest.mark.parametrize("integrity,trust", [(b"i", b""), (b"", b"t"), (b"i", b"t")])
+def test_catalogs_without_cl4(integrity, trust):
+    with pytest.raises(ValueError, match="catalogs require cL4"):
+        synthetic_plan(adt_blob(), exclave_integrity=integrity, exclave_trustcache=trust)
 
 
 def check_exclave_map(plan):

@@ -213,21 +213,18 @@ def _minimal_manifest(*extra_lines):
 def _parse_manifest_rc(manifest_text):
     d = Path(tempfile.mkdtemp())
     (d / "manifest").write_text(manifest_text)
-    (d / "adt").write_bytes(b"\x00" * 16)
-    (d / "params").write_text(f"dram_base {DRAM:x}\nphys_base {PHYS:x}\n")
-    r = subprocess.run([host(), "plan", d / "manifest", d / "adt", d / "params", d],
+    r = subprocess.run([host(), "parse", d / "manifest"],
                        capture_output=True, text=True,
                        env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
     return r.returncode, r.stdout + r.stderr
 
 
 def test_chosen_manifest_parse_validation():
-    # Valid chosen lines pass manifest parsing (they fail later on the dummy 16-byte ADT).
     rc, out = _parse_manifest_rc(_minimal_manifest(
         "chosen boot-uuid 31323300",
         "chosen asmb/lp-spih " + "ab" * 48,
     ))
-    assert rc != 0 and "ERR manifest:" not in out, out
+    assert rc == 0, out
 
     bad_cases = [
         (["chosen /boot-uuid 00"], "bad chosen line"),
@@ -509,14 +506,70 @@ def test_synthetic_esp_exclave_maps():
 
 @patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))
 @patch.object(esp_macos, "hide_nodes", lambda *_: ([], [1]))
+def test_disabled_esp_maps():
+    from test_sptm_virt_plan import INHERITED_CASES, check_disabled_plan, disabled_adt
+
+    files, _, _ = synthetic_esp()
+    for case in INHERITED_CASES:
+        check_disabled_plan(compare(*files, disabled_adt(case), None, None))
+
+
+ORPHAN_CATALOGS = (("exic",), ("extc",), ("exic", "extc"))
+
+
+def test_disabled_esp_manifest():
+    for keys in (*ORPHAN_CATALOGS, ("cl4",)):
+        lines = [f"file {k} {k}.bin 0x40 " + "00" * 32 for k in keys]
+        rc, out = _parse_manifest_rc(_minimal_manifest(*lines))
+        assert rc == 1 and "ERR manifest:" in out and "cl4" in out, (keys, out)
+
+
+@patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))
+@patch.object(esp_macos, "hide_nodes", lambda *_: ([], [1]))
+def test_disabled_esp_payloads():
+    from test_sptm_virt_plan import adt_blob
+
+    files, _, lens = synthetic_esp()
+    adt = adt_blob()
+    bundle = esp_macos.build(*files, adt)
+    for keys in (*ORPHAN_CATALOGS, ("cl4",)):
+        lengths = dict(lens, cl4=0, exic=0, extc=0)
+        lengths.update((k, lens[k]) for k in keys)
+        c_plan(bundle, adt, lengths, files[3], [], VIDEO, error="plan: cl4")
+
+
+def check_invalid_bundle(files, exclave):
+    from test_sptm_virt_plan import adt_blob
+
+    try:
+        esp_macos.build(*files, adt_blob(), exclave=exclave)
+    except esp_macos.BundleError as exc:
+        assert "cL4" in str(exc)
+    else:
+        raise AssertionError("accepted an incomplete cL4 bundle")
+
+
+def test_disabled_esp_bundle():
+    files, exclave, _ = synthetic_esp()
+    for keys in ORPHAN_CATALOGS:
+        ic = exclave[3] if "exic" in keys else b""
+        tc = exclave[4] if "extc" in keys else b""
+        check_invalid_bundle(files, (None, 0, 0, ic, tc))
+
+
+@patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))
+@patch.object(esp_macos, "hide_nodes", lambda *_: ([], [1]))
 def test_esp_empty_catalogs():
     from test_sptm_virt_plan import adt_blob
 
     files, exclave, lens = synthetic_esp()
     adt = adt_blob()
     bundle = esp_macos.build(*files, adt, exclave=exclave)
-    for key in ("exic", "extc", "cl4"):
+    for key, index in (("exic", 3), ("extc", 4), ("cl4", 0)):
         c_plan(bundle, adt, dict(lens, **{key: 0}), files[3], [], VIDEO, error="cl4")
+        incomplete = list(exclave)
+        incomplete[index] = b"" if index else SimpleNamespace(payload=b"")
+        check_invalid_bundle(files, incomplete)
 
 
 @patch.object(esp_macos.sptm_patch, "plan", lambda *_: dict(patches=[], mte=None, ctrr_stash_off=0))

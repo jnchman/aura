@@ -309,10 +309,11 @@ AURA_XTEXT int esp_manifest_parse(struct esp_manifest *m, char *text, u64 len, c
     for (int i = ESP_SPTM; i <= ESP_XNU; i++)
         if (!m->img[i].nseg || !m->img[i].virthi)
             FAIL("manifest: no %s image", esp_ids[i]);
-    if (m->cl4 &&
-        (!m->file[ESP_CL4].present || !m->file[ESP_EXIC].present || !m->file[ESP_EXTC].present ||
-         !m->cl4r[0][1] || !m->cl4r[1][1] || !m->cl4r[2][1] || !m->cl4r[3][1]))
-        FAIL("manifest: cl4 needs the bundle, both exclave files and four regions");
+    for (int i = ESP_CL4; i <= ESP_EXTC; i++)
+        if (m->file[i].present != m->cl4)
+            FAIL("manifest: cl4 file mismatch for %s", esp_ids[i]);
+    if (m->cl4 && (!m->cl4r[0][1] || !m->cl4r[1][1] || !m->cl4r[2][1] || !m->cl4r[3][1]))
+        FAIL("manifest: cl4 needs four regions");
     return 0;
 }
 
@@ -396,6 +397,7 @@ AURA_XTEXT static int esp_end(struct esp_plan *p, struct esp_cursor *c, const ch
 struct aw {
     const struct esp_plan_in *in;
     const struct esp_plan *pl;
+    const struct esp_load *catalogs; /* exic and extc, or NULL without cL4 */
     const u8 *a;
     u32 alen;
     u8 *o;
@@ -473,8 +475,8 @@ AURA_XTEXT static void adt_name(struct aw *w, u32 off, char *out, u32 cap)
 AURA_XTEXT static bool aw_hidden(struct aw *w, const char *path)
 {
     const struct esp_manifest *m = w->in->m;
-    /* Replace every inherited map with one built from this plan in aw_chosen_kids. */
-    if (m->cl4 && !strcmp(path, "/chosen/exclave-memory-map"))
+    /* Only aw_chosen_kids may publish a map, and only for a planned cL4. */
+    if (!strcmp(path, "/chosen/exclave-memory-map"))
         return true;
     for (u32 i = 0; i < m->nhide; i++)
         if (!strcmp(m->hide[i], path))
@@ -651,23 +653,15 @@ AURA_XTEXT static u32 aw_chosen_kids(struct aw *w)
         }
         n++;
     }
-    const struct esp_plan *pl = w->pl;
-    const struct esp_region *ic = NULL, *tc = NULL;
-    for (u32 i = 0; i < pl->nregion; i++) {
-        if (!strcmp(pl->region[i].name, "ExclaveOSIntegrityCatalog"))
-            ic = &pl->region[i];
-        if (!strcmp(pl->region[i].name, "ExclaveOSTrustCache"))
-            tc = &pl->region[i];
-    }
-    if (w->in->m->cl4 && ic && tc) {
+    if (w->catalogs) {
         aw_hdr(w, 1, 2);
         aw_prop(w, "name", "exclave-memory-map", 19, 0);
-        const struct esp_region *r[2] = {ic, tc};
         for (int i = 0; i < 2; i++) {
+            const struct esp_load *load = &w->catalogs[i];
             u32 flags = 0;
             aw_hdr(w, 3, 0);
-            aw_prop(w, "name", r[i]->name, strlen(r[i]->name) + 1, 0);
-            aw_region(w, "range", r[i]->pa, r[i]->size);
+            aw_prop(w, "name", load->what, strlen(load->what) + 1, 0);
+            aw_region(w, "range", load->pa, load->size);
             aw_prop(w, "flags", &flags, 4, 0);
         }
         n++;
@@ -727,6 +721,9 @@ AURA_XTEXT static u32 aw_node(struct aw *w, u32 off, char *path, u32 plen, int d
         u32 lf = rd32(w->a + p + 32), len = lf & 0x7fffffff, fl = lf >> 31;
         const u8 *v = w->a + p + 36;
         p += 36 + ((len + 3) & ~3);
+        if (mm && !w->catalogs &&
+            (!strcmp(name, "ExclaveOSIntegrityCatalog") || !strcmp(name, "ExclaveOSTrustCache")))
+            continue;
         if (mm && !aw_copy_matches(in, name, v, len)) {
             esp_fmt(w->err, sizeof(w->err), "invalid iBoot copy %s", name);
             w->bad = true;
@@ -907,8 +904,9 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     struct esp_cursor c = {in->dram_base, in->dram_base};
     memset(out, 0, sizeof(*out));
 
-    if (m->cl4 && (!in->file_len[ESP_CL4] || !in->file_len[ESP_EXIC] || !in->file_len[ESP_EXTC]))
-        FAIL("plan: cl4 requires the bundle and both catalogs");
+    for (int i = ESP_CL4; i <= ESP_EXTC; i++)
+        if ((in->file_len[i] != 0) != m->cl4)
+            FAIL("plan: cl4 payload mismatch for %s", esp_ids[i]);
 
     u64 tc_len = in->file_len[ESP_TC] + (in->tc_container ? 0 : 8);
     u64 tc_size = rp(tc_len);
@@ -1022,13 +1020,18 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     bad |= esp_end(out, &c, "BootArgs");
     u64 rd_pa = c.head;
     bad |= esp_end(out, &c, "RAMDisk");
-    u64 xpa[2] = {0};
-    for (int r = 0; m->cl4 && r < 2; r++) {
-        int img = r ? ESP_EXTC : ESP_EXIC;
-        bad |= esp_load(out, r ? "ExclaveOSTrustCache" : "ExclaveOSIntegrityCatalog", c.head, img,
-                        0, in->file_len[img], rp(in->file_len[img]));
-        xpa[r] = c.head;
-        c.head += rp(in->file_len[img]);
+    /* Both memory maps use the same pair of loads, in integrity/trust order. */
+    const struct esp_load *catalogs = NULL;
+    if (m->cl4) {
+        catalogs = &out->load[out->nload];
+        for (int img = ESP_EXIC; img <= ESP_EXTC; img++) {
+            const char *name =
+                img == ESP_EXIC ? "ExclaveOSIntegrityCatalog" : "ExclaveOSTrustCache";
+            u64 size = in->file_len[img];
+            if (esp_load(out, name, c.head, img, 0, size, rp(size)) < 0)
+                FAIL("plan: a segment or table overflowed");
+            c.head += rp(size);
+        }
     }
     c.tail = c.head;
     struct aw *w = NULL;
@@ -1072,8 +1075,8 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
             esp_reg(out, "CL4-rx", cl4pa[0], cl4sz[0]) | esp_reg(out, "CL4-rw", cl4pa[2], cl4sz[2]);
         bad |=
             esp_reg(out, "CL4-le", cl4pa[3], cl4sz[3]) | esp_reg(out, "CL4-ro", cl4pa[1], cl4sz[1]);
-        bad |= esp_reg(out, "ExclaveOSIntegrityCatalog", xpa[0], in->file_len[ESP_EXIC]);
-        bad |= esp_reg(out, "ExclaveOSTrustCache", xpa[1], in->file_len[ESP_EXTC]);
+        for (int i = 0; i < 2; i++)
+            bad |= esp_reg(out, catalogs[i].what, catalogs[i].pa, catalogs[i].size);
     } else {
         bad |= esp_reg(out, "CL4-entry", 0, 0) | esp_reg(out, "CL4-virt", 0, 0);
         bad |= esp_reg(out, "CL4-rx", ABSENT, ABSENT) | esp_reg(out, "CL4-ro", ABSENT, ABSENT);
@@ -1087,6 +1090,7 @@ AURA_XTEXT int esp_plan(const struct esp_plan_in *in, struct esp_plan *out, u8 *
     memset(w, 0, sizeof(*w));
     w->in = in;
     w->pl = out;
+    w->catalogs = catalogs;
     w->a = in->adt;
     w->alen = in->adt_len;
     w->o = adt_out;
