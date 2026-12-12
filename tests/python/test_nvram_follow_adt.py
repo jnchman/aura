@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0-only
-"""dt_nvram_follow_adt() moves the nvram alias to the boot NOR on the ADT's controller.
+"""dt_set_nvram() moves the nvram alias to the boot NOR on the ADT's controller.
 
 The kboot.c helpers run on a real tree, built with libfdt's sequential writer, laid out as the
 T8122 J613/J615 DTs are: the boot NOR described on spi1 (disabled) and on qspi (enabled), with
@@ -11,35 +11,34 @@ import subprocess
 
 import pytest
 
+from host_compiler import host_cc
+
 SPI1 = 0x2A1104000
 QSPI = 0x2A1118000
 QSPI_PART = "/soc/spi@2a1118000/flash@0/partitions/partition@700000"
 SPI1_PART = "/soc/spi@2a1104000/flash@0/partitions/partition@700000"
 
 
-@pytest.mark.parametrize("both, ctrl, alias, enabled, disabled, unchanged", [
+@pytest.mark.parametrize("both, ctrl, alias, enabled, disabled, refusal", [
     # The ADT has the NOR on spi1 (J615, older system firmware): spi1 takes over, qspi's goes.
-    (True, SPI1, SPI1_PART, "/soc/spi@2a1104000", "/soc/spi@2a1118000/flash@0", False),
+    (True, SPI1, SPI1_PART, "/soc/spi@2a1104000", "/soc/spi@2a1118000/flash@0", None),
     # The ADT has it on qspi (J613/J615, system firmware 27.2): qspi stays, spi1's flash goes.
-    (True, QSPI, QSPI_PART, "/soc/spi@2a1118000", "/soc/spi@2a1104000/flash@0", False),
+    (True, QSPI, QSPI_PART, "/soc/spi@2a1118000", "/soc/spi@2a1104000/flash@0", None),
     # A controller no partition sits on: the tree is left exactly as it was.
-    (True, 0x2A1100000, QSPI_PART, None, None, True),
+    (True, 0x2A1100000, QSPI_PART, None, None, "unknown"),
+    # Both partitions map to the same controller: do not patch the previous alias.
+    (True, SPI1, QSPI_PART, None, None, "ambiguous"),
+    (True, QSPI, QSPI_PART, None, None, "unreadable"),
+    (True, QSPI, QSPI_PART, None, None, "bad-label"),
     # One NOR, on spi1 (M1/M2/M3 boards): the alias already points there; nothing is disabled.
-    (False, SPI1, SPI1_PART, "/soc/spi@2a1104000", None, False),
-], ids=["spi1-firmware", "qspi-firmware", "unknown-controller", "spi1-only"])
-def test_nvram_follow_adt(tmp_path, both, ctrl, alias, enabled, disabled, unchanged):
+    (False, SPI1, SPI1_PART, "/soc/spi@2a1104000", None, None),
+], ids=["spi1-firmware", "qspi-firmware", "unknown-controller", "ambiguous", "unreadable",
+        "bad-label", "spi1-only"])
+def test_nvram_follow_adt(tmp_path, both, ctrl, alias, enabled, disabled, refusal):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/kboot.c").read_text()
 
-    def definition(start_text, terminator):
-        begin = source.index(start_text)
-        return source[begin:source.index(terminator, begin) + len(terminator)]
-
-    helper = "\n".join((
-        definition("#define NVRAM_DT_MAX_FLASHES", "\n\n"),
-        definition("static int dt_nvram_partition_controller(", "\n}"),
-        definition("static void dt_nvram_follow_adt(", "\n}"),
-    ))
+    helper = source[source.index("#define NVRAM_START"):source.index("static int dt_set_wifi(")]
     harness = r'''
 #include <assert.h>
 #include <stdarg.h>
@@ -58,7 +57,31 @@ int debug_printf(const char *fmt, ...)
     va_end(ap);
     return ret;
 }
-static void *dt;
+#define ESP_STAGE2 1
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+static void *dt, *adt;
+static int adt_path_offset_trace(const void *tree, const char *path, int *offsets)
+{
+    (void)tree;
+    if (!strstr(path, CTRL == 0x2a1104000UL ? "/spi1/" : "/qspi/"))
+        return -1;
+    int trace[] = {1, 2, 3, 4, 0};
+    memcpy(offsets, trace, sizeof(trace));
+    return 4;
+}
+static int adt_get_reg(const void *tree, int *path, const char *prop, int index, u64 *a, u64 *s)
+{
+    (void)tree;
+    assert(!strcmp(prop, "reg") && index == 0);
+    if (path[2] == 0) {
+        if (UNREADABLE) return -1;
+        *a = CTRL;
+    } else {
+        *a = 0x700000;
+        *s = 0xc0000;
+    }
+    return 0;
+}
 ''' + helper + r'''
 static void nor(void *t, const char *name, const char *status, int part_disabled)
 {
@@ -77,7 +100,7 @@ static void nor(void *t, const char *name, const char *status, int part_disabled
     fdt_property_u32(t, "#address-cells", 1);
     fdt_property_u32(t, "#size-cells", 1);
     fdt_begin_node(t, "partition@700000");
-    fdt_property_string(t, "label", "nvram");
+    fdt_property(t, "label", "nvram", BAD_LABEL ? 5 : 6);
     if (part_disabled)
         fdt_property_string(t, "status", "disabled");
     fdt_end_node(t);
@@ -130,16 +153,20 @@ int main(void)
     assert(!fdt_open_into(tree, tree, TREE_SIZE));
     set_reg(tree, "/soc/spi@2a1104000", 0x2a1104000ULL);
     if (BOTH)
-        set_reg(tree, "/soc/spi@2a1118000", 0x2a1118000ULL);
+        set_reg(tree, "/soc/spi@2a1118000", AMBIGUOUS ? CTRL : 0x2a1118000ULL);
     memcpy(before, tree, TREE_SIZE);
 
-    dt_nvram_follow_adt(CTRL);
+    assert(!dt_set_nvram());
 
     if (UNCHANGED) {
         assert(!memcmp(before, tree, TREE_SIZE));
         return 0;
     }
     assert(!strcmp(fdt_get_alias(dt, "nvram"), ALIAS));
+    int len;
+    const fdt32_t *reg = fdt_getprop(dt, fdt_path_offset(dt, ALIAS), "reg", &len);
+    assert(reg && len == 8 && fdt32_ld(reg) == 0x700000 && fdt32_ld(reg + 1) == 0xc0000);
+    assert(!strcmp(status(ALIAS), "okay"));
     assert(!strcmp(status(ENABLED), "okay"));
     assert(!strcmp(status(ENABLED "/flash@0"), "okay"));
     if (DISABLED[0])
@@ -152,10 +179,13 @@ int main(void)
     binary = tmp_path / "nvram-follow-adt"
     q = lambda s: f'"{s or ""}"'
     subprocess.run(
-        ["cc", "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+        host_cc() + [
+         "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
          "-Wno-format", "-fsanitize=address,undefined", "-fno-sanitize-recover=undefined",
-         f"-DBOTH={int(both)}", f"-DCTRL={ctrl:#x}ULL", f"-DALIAS={q(alias)}",
-         f"-DENABLED={q(enabled)}", f"-DDISABLED={q(disabled)}", f"-DUNCHANGED={int(unchanged)}",
+         f"-DAMBIGUOUS={int(refusal == 'ambiguous')}", f"-DUNREADABLE={int(refusal == 'unreadable')}",
+         f"-DBAD_LABEL={int(refusal == 'bad-label')}", f"-DBOTH={int(both)}",
+         f"-DCTRL={ctrl:#x}ULL", f"-DALIAS={q(alias)}",
+         f"-DENABLED={q(enabled)}", f"-DDISABLED={q(disabled)}", f"-DUNCHANGED={int(bool(refusal))}",
          f"-I{repo / 'src'}", "-x", "c", "-", "-x", "none",
          *(str(repo / f) for f in ("src/devicetree.c", "src/fdt_disable.c",
                                    "src/libfdt/fdt.c", "src/libfdt/fdt_ro.c",

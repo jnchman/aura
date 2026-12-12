@@ -3230,8 +3230,9 @@ static const char *const nvram_adt_paths[] = {"/arm-io/spi1/spinor/anvram",
  */
 static int dt_nvram_partition_controller(int part, int *flash)
 {
-    const char *label = fdt_getprop(dt, part, "label", NULL);
-    if (!label || strcmp(label, "nvram"))
+    int len;
+    const char *label = fdt_getprop(dt, part, "label", &len);
+    if (!label || len != sizeof("nvram") || memcmp(label, "nvram", sizeof("nvram")))
         return -FDT_ERR_NOTFOUND;
 
     int parts = fdt_parent_offset(dt, part);
@@ -3254,7 +3255,7 @@ static int dt_nvram_partition_controller(int part, int *flash)
  * enable that controller and flash, and disable the other NOR flashes, which would only probe an
  * empty bus. A DT with no partition on that controller keeps its alias as it is.
  */
-static void dt_nvram_follow_adt(u64 ctrl_base)
+static bool dt_nvram_follow_adt(u64 ctrl_base)
 {
     char target[NVRAM_DT_PATH_LEN] = "";
     char others[NVRAM_DT_MAX_FLASHES][NVRAM_DT_PATH_LEN];
@@ -3271,26 +3272,26 @@ static void dt_nvram_follow_adt(u64 ctrl_base)
         if (dt_get_address(dt, ctrl) == ctrl_base) {
             if (target[0]) {
                 printf("DT: more than one nvram partition on the ADT's NOR controller\n");
-                return;
+                return false;
             }
             if (fdt_get_path(dt, node, target, sizeof(target)))
-                return;
+                return false;
         } else if (n_others < NVRAM_DT_MAX_FLASHES) {
             if (fdt_get_path(dt, flash, others[n_others], sizeof(others[0])))
-                return;
+                return false;
             n_others++;
         }
     }
 
-    if (!target[0]) {
+    if (node != -FDT_ERR_NOTFOUND || !target[0]) {
         printf("DT: no nvram partition on the ADT's NOR controller (0x%lx)\n", ctrl_base);
-        return;
+        return false;
     }
 
     int aliases = fdt_path_offset(dt, "/aliases");
     if (aliases < 0 || fdt_setprop_string(dt, aliases, "nvram", target)) {
         printf("FDT: couldn't point the nvram alias at %s\n", target);
-        return;
+        return false;
     }
 
     /*
@@ -3300,8 +3301,10 @@ static void dt_nvram_follow_adt(u64 ctrl_base)
     int flash;
     int ctrl = dt_nvram_partition_controller(fdt_path_offset(dt, target), &flash);
     if (ctrl < 0 || fdt_setprop_string(dt, flash, "status", "okay") ||
-        fdt_setprop_string(dt, fdt_parent_offset(dt, flash), "status", "okay"))
+        fdt_setprop_string(dt, ctrl, "status", "okay")) {
         printf("FDT: couldn't enable the boot NOR flash and its controller\n");
+        return false;
+    }
 
     for (size_t i = 0; i < n_others; i++) {
         int other = fdt_path_offset(dt, others[i]);
@@ -3310,6 +3313,7 @@ static void dt_nvram_follow_adt(u64 ctrl_base)
     }
 
     printf("DT: nvram on %s, as the ADT places the boot NOR\n", target);
+    return true;
 }
 #endif /* ESP_STAGE2 */
 
@@ -3326,36 +3330,25 @@ static int dt_set_nvram(void)
         return 0;
     }
 
-    int pp = 0;
-    while (adt_path[pp])
-        pp++;
-    adt_path[pp + 1] = 0;
-
     int ret = adt_get_reg(adt, adt_path, "reg", 0, &start, &size);
     if (ret < 0) {
         printf("ADT: could not read nvram partition start/size\n");
         return 0;
     }
 
-    if (start != NVRAM_START || size > NVRAM_MAX_SIZE) {
-
+    if (start != NVRAM_START || !size || size > NVRAM_MAX_SIZE) {
         printf("ADT: unexpected nvram partition start (0x%lx) size (0x%lx)\n", start, size);
         return 0;
     }
 
 #ifdef ESP_STAGE2
-    /* The trace is [..., controller, spinor, anvram]: keep it up to the controller. */
-    u64 ctrl_base = 0;
-    if (pp >= 3) {
-        int ctrl_path[8];
-        memcpy(ctrl_path, adt_path, sizeof(ctrl_path));
-        ctrl_path[pp - 2] = 0;
-        if (adt_get_reg(adt, ctrl_path, "reg", 0, &ctrl_base, NULL) < 0)
-            ctrl_base = 0;
-    }
-
-    if (ctrl_base)
-        dt_nvram_follow_adt(ctrl_base);
+    /* Both paths trace arm-io, controller, spinor, anvram. Keep just the first two. */
+    adt_path[2] = 0;
+    u64 ctrl_base;
+    /* Never copy the ADT extent onto a stale alias if controller selection failed. */
+    if (adt_get_reg(adt, adt_path, "reg", 0, &ctrl_base, NULL) < 0 || !ctrl_base ||
+        !dt_nvram_follow_adt(ctrl_base))
+        return 0;
 #endif /* ESP_STAGE2 */
 
     int node = fdt_path_offset(dt, "nvram");

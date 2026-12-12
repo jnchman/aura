@@ -9,6 +9,8 @@ import subprocess
 
 import pytest
 
+from host_compiler import host_cc
+
 SPI1 = "/arm-io/spi1/spinor/anvram"
 QSPI = "/arm-io/qspi/spinor/anvram"
 
@@ -19,8 +21,9 @@ QSPI = "/arm-io/qspi/spinor/anvram"
     ((SPI1, QSPI), 0x700000, 0x100000, True),     # spi1 is looked up first
     ((), 0x700000, 0xc0000, False),               # neither: the DT is left alone
     ((QSPI,), 0x600000, 0xc0000, False),          # an unexpected start is still refused
+    ((QSPI,), 0x700000, 0, False),               # no partition extent
     ((QSPI,), 0x700000, 0x200000, False),         # as is a partition over 1 MiB
-], ids=["spi1", "qspi", "both", "none", "qspi-bad-start", "qspi-too-big"])
+], ids=["spi1", "qspi", "both", "none", "qspi-bad-start", "qspi-empty", "qspi-too-big"])
 def test_nvram_partition_from_spi1_or_qspi(tmp_path, present, start, size, filled):
     repo = Path(__file__).resolve().parents[2]
     source = (repo / "src/kboot.c").read_text()
@@ -36,6 +39,7 @@ def test_nvram_partition_from_spi1_or_qspi(tmp_path, present, start, size, fille
     paths = ", ".join(f'"{p}"' for p in present) or "NULL"
     harness = r'''
 #include <assert.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -73,7 +77,7 @@ static int adt_get_reg(const void *tree, int *path, const char *prop, int i, u64
 }
 static u64 followed;
 #ifdef ESP_STAGE2
-static void dt_nvram_follow_adt(u64 base) { followed = base; }
+static bool dt_nvram_follow_adt(u64 base) { followed = base; return true; }
 #endif
 static int fdt_path_offset(const void *tree, const char *path)
 { (void)tree; assert(!strcmp(path, "nvram")); return 7; }
@@ -110,7 +114,10 @@ int main(void)
 '''
     for suffix, extra in (("stage2", ["-DESP_STAGE2=1"]), ("stage1", [])):
         binary = tmp_path / f"nvram-partition-paths-{suffix}"
-        subprocess.run(["cc", "-DCTRL=0x2a1104000UL", f"-DSTART={start:#x}", f"-DSIZE={size:#x}", f"-DFILLED={int(filled)}",
+        subprocess.run(host_cc() + [
+                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-DCTRL=0x2a1104000UL", f"-DSTART={start:#x}", f"-DSIZE={size:#x}",
+                        f"-DFILLED={int(filled)}",
                         *extra, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-variable",
                         "-x", "c", "-", "-o", str(binary)],
                        input=harness, text=True, check=True)
